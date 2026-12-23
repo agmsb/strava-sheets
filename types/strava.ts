@@ -63,3 +63,32 @@ export interface DashboardStats {
   totalMovingTimeSeconds: number;
   avgSpeedMph: number;
 }
+
+export interface MonthlyStatsPoint {
+  monthKey: string; // YYYY-MM
+  label: string; // e.g. 'Oct 2026'
+  distanceMiles: number;
+  elevationFeet: number;
+  movingTimeSeconds: number;
+  activityCount: number;
+}
+
+export interface WeeklyVolumePoint {
+  weekKey: string; // YYYY-MM-DD (Monday of ISO week)
+  label: string; // e.g. 'Sep 28'
+  movingTimeHours: number;
+  movingTimeSeconds: number;
+  distanceMiles: number;
+  elevationFeet: number;
+  activityCount: number;
+}
+
+export interface RidePerformancePoint {
+  id: number;
+  name: string;
+  date: string;
+  avgSpeedMph: number;
+  elevationFeet: number;
+  distanceMiles: number;
+  movingTimeSeconds: number;
+}
