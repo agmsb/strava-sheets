@@ -8,6 +8,7 @@ import {
   MOCK_ACTIVITIES,
 } from '@/lib/strava';
 import { StatCard } from '@/components/StatCard';
+import { AnalyticsCharts } from '@/components/AnalyticsCharts';
 import { ActivityTable } from '@/components/ActivityTable';
 import { SyncButton } from '@/components/SyncButton';
 import { SegmentViewer } from '@/components/SegmentViewer';
@@ -214,6 +215,9 @@ export default function DashboardPage() {
             />
           </div>
         </section>
+
+        {/* Interactive Visual Analytics Charts */}
+        <AnalyticsCharts activities={activities} isDemo={isDemo} />
 
         {/* Activity Ride Table & Export Controls */}
         <section className="space-y-4">
