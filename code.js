@@ -94,6 +94,7 @@ function onOpen() {
         .addItem('Create roll-up sheets', 'setupRollupSheets')
         .addItem('Get all rides', 'runAllRideProcessing')
         .addSeparator()
+        .addItem('Reset backfill progress', 'resetBackfillProgress')
         .addItem('Reset Strava authorization', 'resetStravaAuth')
     )
     .addSeparator()
@@ -181,7 +182,7 @@ function authorizeStrava() {
   ui.logAuthorizationUrl(service.getAuthorizationUrl());
 }
 
-// Clears stored Strava OAuth tokens so the user can re-authorize cleanly.
+// Clears stored Strava OAuth tokens and any saved backfill cursors so the user can re-authorize cleanly.
 function resetStravaAuth() {
   if (!hasStravaCredentials()) {
     ui.alert(
@@ -192,10 +193,29 @@ function resetStravaAuth() {
   }
 
   getStravaService().reset();
+  clearAllPaginationCursors();
   ui.alert(
     'Strava authorization has been reset.\n\n' +
     'Next step: run "Strava > Setup > Authorize Strava" to reconnect your Strava account.'
   );
+}
+
+// Clears all saved pagination cursors so the next full backfill starts from the beginning.
+function resetBackfillProgress() {
+  const clearedCount = clearAllPaginationCursors();
+  if (clearedCount > 0) {
+    ui.alert(
+      'Backfill progress has been reset.\n\n' +
+      'Next step: run "Strava > Setup > Get all rides" to start a fresh import from the beginning.'
+    );
+    return clearedCount;
+  }
+
+  ui.alert(
+    'No paused backfill progress was found.\n\n' +
+    'Your next "Strava > Setup > Get all rides" run will start from the beginning.'
+  );
+  return 0;
 }
 
 // Ensures a known target sheet exists with frozen canonical headers and upgrades missing trailing headers in place.
@@ -463,6 +483,17 @@ function viewSyncStatus() {
     }
   }
 
+  const activeCursors = getActivePaginationCursors();
+  if (activeCursors.length > 0) {
+    const cursorDescriptions = activeCursors.map(
+      (cursor) => `${cursor.endpoint} (${formatPaginationCursorDetails(cursor)})`
+    );
+    lines.push(
+      `Backfill status: Paused on ${cursorDescriptions.join(', ')}. ` +
+      'Run "Strava > Setup > Get all rides" to resume or "Strava > Setup > Reset backfill progress" to start over.'
+    );
+  }
+
   const setupNote = getAutomationSetupNote(lastStatus);
   if (setupNote) {
     lines.push('', setupNote);
@@ -487,23 +518,136 @@ function getPaginationCursorKey(endpoint) {
   return `${PAGINATION_CURSOR_PREFIX}${endpoint}`;
 }
 
-// Reads the saved resume page for an endpoint from user properties, defaulting to 1.
-function getPaginationCursor(endpoint) {
-  const raw = PropertiesService.getUserProperties().getProperty(getPaginationCursorKey(endpoint));
-  const parsed = parseInt(raw, 10);
-  return Number.isInteger(parsed) && parsed > 1 ? parsed : 1;
+// Normalizes a cursor object or legacy integer page into { page, before }.
+function normalizePaginationCursor(cursor) {
+  if (typeof cursor === 'number') {
+    const page = Number.isInteger(cursor) && cursor > 1 ? cursor : 1;
+    return { page, before: null };
+  }
+
+  if (!cursor || typeof cursor !== 'object') {
+    return { page: 1, before: null };
+  }
+
+  const rawPage = Number(cursor.page);
+  const page = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
+
+  let before = null;
+  if (cursor.before !== null && cursor.before !== undefined && cursor.before !== '') {
+    const rawBefore = Number(cursor.before);
+    if (Number.isFinite(rawBefore) && rawBefore > 0) {
+      before = Math.floor(rawBefore);
+    }
+  }
+
+  return { page, before };
 }
 
-// Saves the next page cursor for an endpoint in user properties.
-function setPaginationCursor(endpoint, nextPage) {
-  if (Number.isInteger(nextPage) && nextPage > 1) {
-    PropertiesService.getUserProperties().setProperty(getPaginationCursorKey(endpoint), String(nextPage));
+// Parses a stored cursor string (JSON object or legacy integer) into { page, before } without throwing.
+function parsePaginationCursor(raw) {
+  if (raw === null || raw === undefined) {
+    return { page: 1, before: null };
+  }
+
+  const trimmed = String(raw).trim();
+  if (!trimmed) {
+    return { page: 1, before: null };
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (typeof parsed === 'number') {
+      return normalizePaginationCursor(parsed);
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return normalizePaginationCursor(parsed);
+    }
+  } catch (error) {
+    // Fall through to legacy integer parsing below.
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    return normalizePaginationCursor(parseInt(trimmed, 10));
+  }
+
+  return { page: 1, before: null };
+}
+
+// Formats a pagination cursor into a human-readable resume description.
+function formatPaginationCursorDetails(cursor) {
+  const normalized = normalizePaginationCursor(cursor);
+  if (normalized.before !== null) {
+    const iso = new Date(normalized.before * 1000).toISOString().replace(/\.000Z$/, 'Z');
+    return `before ${iso}, page ${normalized.page}`;
+  }
+  return `page ${normalized.page}`;
+}
+
+// Reads the saved resume cursor for an endpoint from user properties, defaulting to { page: 1, before: null }.
+function getPaginationCursor(endpoint) {
+  const raw = PropertiesService.getUserProperties().getProperty(getPaginationCursorKey(endpoint));
+  return parsePaginationCursor(raw);
+}
+
+// Saves the next pagination cursor ({ page, before }) for an endpoint in user properties.
+function setPaginationCursor(endpoint, cursor) {
+  const normalized = normalizePaginationCursor(cursor);
+  if (normalized.before !== null || normalized.page > 1) {
+    PropertiesService.getUserProperties().setProperty(
+      getPaginationCursorKey(endpoint),
+      JSON.stringify(normalized)
+    );
   }
 }
 
 // Clears the saved resume cursor for an endpoint from user properties.
 function clearPaginationCursor(endpoint) {
   PropertiesService.getUserProperties().deleteProperty(getPaginationCursorKey(endpoint));
+}
+
+// Returns all active pagination cursors stored under STRAVA_NEXT_PAGE_* in user properties.
+function getActivePaginationCursors() {
+  const userProps = PropertiesService.getUserProperties();
+  if (!userProps || typeof userProps.getProperties !== 'function') {
+    return [];
+  }
+
+  const allProps = userProps.getProperties() || {};
+  const cursors = [];
+  Object.keys(allProps)
+    .sort()
+    .forEach((key) => {
+      if (!key.startsWith(PAGINATION_CURSOR_PREFIX)) {
+        return;
+      }
+      const parsed = parsePaginationCursor(allProps[key]);
+      if (parsed.before !== null || parsed.page > 1) {
+        cursors.push({
+          endpoint: key.slice(PAGINATION_CURSOR_PREFIX.length),
+          page: parsed.page,
+          before: parsed.before,
+        });
+      }
+    });
+  return cursors;
+}
+
+// Deletes all STRAVA_NEXT_PAGE_* cursor keys from user properties and returns the number cleared.
+function clearAllPaginationCursors() {
+  const userProps = PropertiesService.getUserProperties();
+  if (!userProps || typeof userProps.getProperties !== 'function') {
+    return 0;
+  }
+
+  const allProps = userProps.getProperties() || {};
+  let clearedCount = 0;
+  Object.keys(allProps).forEach((key) => {
+    if (key.startsWith(PAGINATION_CURSOR_PREFIX)) {
+      userProps.deleteProperty(key);
+      clearedCount++;
+    }
+  });
+  return clearedCount;
 }
 
 // Records the outcome of a sync run in script properties.
@@ -642,25 +786,32 @@ function processData(config, options = {}) {
     if (isPaginated) {
       if (rawData.completed) {
         clearPaginationCursor(rawData.endpoint);
-      } else if (rawData.nextPage) {
-        setPaginationCursor(rawData.endpoint, rawData.nextPage);
-        const itemLabel = config.sheetName === 'raw_data' ? 'ride' : 'row';
-        const partialMsg =
-          `Imported ${writtenCount} ${itemLabel}${writtenCount === 1 ? '' : 's'} ` +
-          `before pausing (${rawData.stopReason}). Re-run to resume from page ${rawData.nextPage}.`;
-        Logger.log(partialMsg);
-        if (shouldRecordStatus) {
-          recordSyncStatus('partial', writtenCount, partialMsg, interactive);
+      } else {
+        const nextCursor = rawData.nextCursor
+          ? normalizePaginationCursor(rawData.nextCursor)
+          : (rawData.nextPage ? normalizePaginationCursor(rawData.nextPage) : null);
+        if (nextCursor && (nextCursor.before !== null || nextCursor.page > 1)) {
+          setPaginationCursor(rawData.endpoint, nextCursor);
+          const itemLabel = config.sheetName === 'raw_data' ? 'ride' : 'row';
+          const resumeDescription = formatPaginationCursorDetails(nextCursor);
+          const partialMsg =
+            `Imported ${writtenCount} ${itemLabel}${writtenCount === 1 ? '' : 's'} ` +
+            `before pausing (${rawData.stopReason}). Re-run to resume from ${resumeDescription}.`;
+          Logger.log(partialMsg);
+          if (shouldRecordStatus) {
+            recordSyncStatus('partial', writtenCount, partialMsg, interactive);
+          }
+          if (interactive) {
+            ui.alert(partialMsg);
+          }
+          return {
+            status: 'partial',
+            rideCount: writtenCount,
+            nextPage: nextCursor.page,
+            nextCursor,
+            stopReason: rawData.stopReason,
+          };
         }
-        if (interactive) {
-          ui.alert(partialMsg);
-        }
-        return {
-          status: 'partial',
-          rideCount: writtenCount,
-          nextPage: rawData.nextPage,
-          stopReason: rawData.stopReason,
-        };
       }
     }
 
@@ -997,12 +1148,12 @@ const stravaApi = {
   // Fetches all activities from the user's Strava history using the checkpointed paginated fetcher.
   fetchAllAthleteActivities(options = {}) {
     const baseEndpoint = '/athlete/activities';
-    const result = this._fetchAllPages(baseEndpoint, options);
+    const result = this._fetchAllPages(baseEndpoint, { ...options, useBeforeCursor: true });
     const sortedItems = sortActivitiesByUtcStartDateAsc(result.items);
     Logger.log(
       `Finished fetching ${baseEndpoint}. Activities fetched: ${sortedItems.length} ` +
       `(completed: ${result.completed}, stopReason: ${result.stopReason}` +
-      `${result.nextPage ? `, nextPage: ${result.nextPage}` : ''})`
+      `${result.nextCursor ? `, nextCursor: ${JSON.stringify(result.nextCursor)}` : ''})`
     );
     return {
       ...result,
@@ -1029,39 +1180,86 @@ const stravaApi = {
     };
   },
 
+  // Computes the oldest and newest valid activity epoch (seconds) on a page.
+  _getPageTimestampBounds(items) {
+    let oldestEpoch = Infinity;
+    let newestEpoch = 0;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) {
+        continue;
+      }
+      const epoch = convertToEpoch(item.start_date || item.start_date_local);
+      if (epoch > 0) {
+        if (epoch < oldestEpoch) {
+          oldestEpoch = epoch;
+        }
+        if (epoch > newestEpoch) {
+          newestEpoch = epoch;
+        }
+      }
+    }
+    return {
+      oldestEpoch: oldestEpoch === Infinity ? 0 : oldestEpoch,
+      newestEpoch,
+    };
+  },
+
   // Utility for fetching paginated endpoints with early stop, rate-limit guards, and a 4.5-minute time budget.
   _fetchAllPages(baseEndpoint, options = {}) {
     const perPage = options.perPage || STRAVA_PER_PAGE;
     const timeBudgetMs = options.timeBudgetMs !== undefined ? options.timeBudgetMs : PAGINATION_TIME_BUDGET_MS;
+    const useBeforeCursor = options.useBeforeCursor !== undefined
+      ? Boolean(options.useBeforeCursor)
+      : baseEndpoint === '/athlete/activities';
     const startTime = Date.now();
-    let page = options.startPage !== undefined ? options.startPage : getPaginationCursor(baseEndpoint);
+    const savedCursor = getPaginationCursor(baseEndpoint);
+    let page = options.startPage !== undefined ? options.startPage : savedCursor.page;
+    let before = options.before !== undefined
+      ? options.before
+      : (useBeforeCursor ? savedCursor.before : null);
     let allItems = [];
     let pagesFetched = 0;
 
     while (true) {
       if (pagesFetched > 0 && Date.now() - startTime >= timeBudgetMs) {
-        Logger.log(`Stopping pagination for ${baseEndpoint} before page ${page}: time budget (${timeBudgetMs} ms) reached.`);
+        const nextCursor = { page, before: useBeforeCursor ? before : null };
+        Logger.log(
+          `Stopping pagination for ${baseEndpoint} before ${formatPaginationCursorDetails(nextCursor)}: ` +
+          `time budget (${timeBudgetMs} ms) reached.`
+        );
         return {
           items: allItems,
           nextPage: page,
+          nextCursor,
           completed: false,
           stopReason: 'time_budget',
         };
       }
 
+      const queryParams = [];
+      if (useBeforeCursor && before !== null) {
+        queryParams.push(`before=${before}`);
+      }
+      queryParams.push(`page=${page}`, `per_page=${perPage}`);
       const separator = baseEndpoint.includes('?') ? '&' : '?';
-      const endpoint = `${baseEndpoint}${separator}page=${page}&per_page=${perPage}`;
-      Logger.log(`Fetching page ${page} for ${baseEndpoint}...`);
+      const endpoint = `${baseEndpoint}${separator}${queryParams.join('&')}`;
+      Logger.log(`Fetching ${formatPaginationCursorDetails({ page, before: useBeforeCursor ? before : null })} for ${baseEndpoint}...`);
 
       let items;
       try {
         items = this._fetch(endpoint);
       } catch (error) {
         if (error && error.code === 'RATE_LIMIT' && pagesFetched > 0) {
-          Logger.log(`Stopping pagination for ${baseEndpoint} at page ${page} due to rate limit: ${error.message}`);
+          const nextCursor = { page, before: useBeforeCursor ? before : null };
+          Logger.log(
+            `Stopping pagination for ${baseEndpoint} at ${formatPaginationCursorDetails(nextCursor)} ` +
+            `due to rate limit: ${error.message}`
+          );
           return {
             items: allItems,
             nextPage: page,
+            nextCursor,
             completed: false,
             stopReason: 'rate_limit',
           };
@@ -1075,43 +1273,68 @@ const stravaApi = {
         return {
           items: allItems,
           nextPage: null,
+          nextCursor: null,
           completed: true,
           stopReason: 'completed',
         };
       }
 
       allItems = allItems.concat(items);
-      page++;
 
       // Stop immediately on a partial final page to skip an unnecessary trailing request.
       if (items.length < perPage) {
         return {
           items: allItems,
           nextPage: null,
+          nextCursor: null,
           completed: true,
           stopReason: 'completed',
         };
       }
 
+      if (useBeforeCursor) {
+        const { oldestEpoch, newestEpoch } = this._getPageTimestampBounds(items);
+        if (
+          oldestEpoch > 0 &&
+          oldestEpoch < newestEpoch &&
+          (before === null || oldestEpoch < before)
+        ) {
+          before = oldestEpoch;
+          page = 1;
+        } else {
+          page++;
+        }
+      } else {
+        page++;
+      }
+
       if (this._lastRateLimit && this._lastRateLimit.quotaFull) {
+        const nextCursor = { page, before: useBeforeCursor ? before : null };
         Logger.log(
-          `Stopping pagination for ${baseEndpoint} before page ${page}: Strava rate limit quota reached ` +
+          `Stopping pagination for ${baseEndpoint} before ${formatPaginationCursorDetails(nextCursor)}: ` +
+          `Strava rate limit quota reached ` +
           `(15m: ${this._lastRateLimit.shortUsage}/${this._lastRateLimit.shortLimit}, ` +
           `daily: ${this._lastRateLimit.dailyUsage}/${this._lastRateLimit.dailyLimit}).`
         );
         return {
           items: allItems,
           nextPage: page,
+          nextCursor,
           completed: false,
           stopReason: 'rate_limit',
         };
       }
 
       if (Date.now() - startTime >= timeBudgetMs) {
-        Logger.log(`Stopping pagination for ${baseEndpoint} before page ${page}: time budget (${timeBudgetMs} ms) reached.`);
+        const nextCursor = { page, before: useBeforeCursor ? before : null };
+        Logger.log(
+          `Stopping pagination for ${baseEndpoint} before ${formatPaginationCursorDetails(nextCursor)}: ` +
+          `time budget (${timeBudgetMs} ms) reached.`
+        );
         return {
           items: allItems,
           nextPage: page,
+          nextCursor,
           completed: false,
           stopReason: 'time_budget',
         };

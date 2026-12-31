@@ -14,6 +14,7 @@ function createPropertiesStore(initial = {}) {
   return {
     store,
     getProperty: vi.fn((key) => (Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null)),
+    getProperties: vi.fn(() => ({ ...store })),
     setProperty: vi.fn((key, value) => {
       store[key] = String(value);
     }),
@@ -545,7 +546,9 @@ describe('stravaApi._fetchAllPages early stop, rate-limit pause, and time budget
     expect(env.fetchMock).toHaveBeenCalledTimes(2);
     // 1 header row + 400 flushed rows written before pausing.
     expect(env.rawDataSheet.rows).toHaveLength(401);
-    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBe('3');
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBe(
+      JSON.stringify({ page: 3, before: null })
+    );
 
     // Second run resumes cleanly from page 3 and clears cursor on completion.
     env.setTime(0);
@@ -576,7 +579,301 @@ describe('stravaApi._fetchAllPages early stop, rate-limit pause, and time budget
     expect(result.nextPage).toBe(2);
     expect(result.stopReason).toBe('rate_limit');
     expect(env.rawDataSheet.rows).toHaveLength(201);
-    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBe('2');
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBe(
+      JSON.stringify({ page: 2, before: null })
+    );
+  });
+
+  it('uses before timestamp cursors for /athlete/activities so uploads and deletions between paused runs do not duplicate or skip rides', () => {
+    const baseEpoch = Math.floor(Date.parse('2025-01-01T00:00:00Z') / 1000);
+    const makeChronologicalRide = (id, epochOffsetSeconds) => {
+      const iso = new Date((baseEpoch + epochOffsetSeconds) * 1000).toISOString().replace(/\.000Z$/, 'Z');
+      return {
+        ...makeRide(id),
+        start_date: iso,
+        start_date_local: iso,
+      };
+    };
+
+    // 415 activities ordered newest-first (IDs 415 down to 1, spaced 1 hour apart).
+    let remoteActivities = Array.from({ length: 415 }, (_, idx) => {
+      const id = 415 - idx;
+      return makeChronologicalRide(id, id * 3600);
+    });
+
+    const requestedUrls = [];
+    let env;
+    env = createAppsScriptEnv({
+      rawDataSheet: null,
+      initialTime: 0,
+      fetchImpl: (url) => {
+        requestedUrls.push(url);
+        const parsed = new URL(url);
+        const beforeParam = parsed.searchParams.get('before');
+        const page = Number(parsed.searchParams.get('page') || 1);
+        const perPage = Number(parsed.searchParams.get('per_page') || 200);
+
+        let filtered = remoteActivities;
+        if (beforeParam !== null) {
+          const beforeEpoch = Number(beforeParam);
+          filtered = filtered.filter((a) => Math.floor(Date.parse(a.start_date) / 1000) < beforeEpoch);
+        }
+
+        const start = (page - 1) * perPage;
+        const slice = filtered.slice(start, start + perPage);
+        env.advanceTime(150000); // 2.5 min per page -> hits 270000 ms budget after 2 pages
+        return createHttpResponse(200, slice);
+      },
+    });
+
+    // Run 1: fetches page 1 (IDs 415..216) and page 2 using before=epoch(216) (IDs 215..16), then pauses.
+    const firstRun = env.context.runAllRideProcessing();
+    const expectedAfterPage1Before = baseEpoch + 216 * 3600;
+    const expectedPausedBefore = baseEpoch + 16 * 3600;
+
+    expect(firstRun.status).toBe('partial');
+    expect(firstRun.rideCount).toBe(400);
+    expect(firstRun.nextPage).toBe(1);
+    expect(firstRun.nextCursor).toEqual({ page: 1, before: expectedPausedBefore });
+    expect(requestedUrls).toEqual([
+      'https://www.strava.com/api/v3/athlete/activities?page=1&per_page=200',
+      `https://www.strava.com/api/v3/athlete/activities?before=${expectedAfterPage1Before}&page=1&per_page=200`,
+    ]);
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBe(
+      JSON.stringify({ page: 1, before: expectedPausedBefore })
+    );
+
+    // Mutate Strava history between paused runs: upload 3 brand-new rides and delete 5 already-synced rides.
+    const newlyUploaded = [
+      makeChronologicalRide(503, 503 * 3600),
+      makeChronologicalRide(502, 502 * 3600),
+      makeChronologicalRide(501, 501 * 3600),
+    ];
+    remoteActivities = [
+      ...newlyUploaded,
+      ...remoteActivities.filter((a) => ![410, 405, 350, 250, 200].includes(a.id)),
+    ];
+
+    // Run 2: resumes with before=epoch(16)&page=1 and fetches exact remaining 15 rides (IDs 15..1).
+    env.setTime(0);
+    const secondRun = env.context.runAllRideProcessing();
+    expect(secondRun.status).toBe('success');
+    expect(secondRun.rideCount).toBe(15);
+    expect(requestedUrls[2]).toBe(
+      `https://www.strava.com/api/v3/athlete/activities?before=${expectedPausedBefore}&page=1&per_page=200`
+    );
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBeUndefined();
+
+    // All 415 original rides were written exactly once (no duplicates, no skipped rides).
+    const writtenIds = env.sheets.raw_data.rows.slice(1).map((r) => r[12]);
+    expect(writtenIds).toHaveLength(415);
+    expect(new Set(writtenIds).size).toBe(415);
+    for (let id = 1; id <= 415; id++) {
+      expect(writtenIds).toContain(id);
+    }
+  });
+
+  it('increments page under the same before anchor when all items on a full page share identical timestamps, then advances before when older items appear', () => {
+    const tNew = Math.floor(Date.parse('2025-02-01T10:00:00Z') / 1000);
+    const tSame = Math.floor(Date.parse('2025-01-15T10:00:00Z') / 1000);
+    const tOld = Math.floor(Date.parse('2025-01-01T10:00:00Z') / 1000);
+
+    const makeAtEpoch = (id, epoch) => {
+      const iso = new Date(epoch * 1000).toISOString().replace(/\.000Z$/, 'Z');
+      return { ...makeRide(id), start_date: iso, start_date_local: iso };
+    };
+
+    // Page 1: distinct timestamps from tNew down to tSame + 3600 -> advances before to tSame + 3600, page=1.
+    const anchor1 = tSame + 3600;
+    const page1 = Array.from({ length: 200 }, (_, i) =>
+      makeAtEpoch(1000 - i, i === 199 ? anchor1 : tNew - i)
+    );
+    // Page 2 (before=anchor1, page=1): 200 items all at tSame -> keeps before=anchor1, increments page to 2.
+    const page2 = Array.from({ length: 200 }, (_, i) => makeAtEpoch(800 - i, tSame));
+    // Page 3 (before=anchor1, page=2): 200 items from tSame down to tOld -> advances before to tOld, page=1.
+    const page3 = Array.from({ length: 200 }, (_, i) =>
+      makeAtEpoch(600 - i, i === 199 ? tOld : tSame)
+    );
+    // Page 4 (before=tOld, page=1): 5 final items.
+    const page4 = Array.from({ length: 5 }, (_, i) => makeAtEpoch(400 - i, tOld - (i + 1) * 60));
+
+    const urls = [];
+    const env = createAppsScriptEnv({
+      fetchImpl: (url) => {
+        urls.push(url);
+        if (url === 'https://www.strava.com/api/v3/athlete/activities?page=1&per_page=200') {
+          return createHttpResponse(200, page1);
+        }
+        if (url === `https://www.strava.com/api/v3/athlete/activities?before=${anchor1}&page=1&per_page=200`) {
+          return createHttpResponse(200, page2);
+        }
+        if (url === `https://www.strava.com/api/v3/athlete/activities?before=${anchor1}&page=2&per_page=200`) {
+          return createHttpResponse(200, page3);
+        }
+        if (url === `https://www.strava.com/api/v3/athlete/activities?before=${tOld}&page=1&per_page=200`) {
+          return createHttpResponse(200, page4);
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const result = env.stravaApi.fetchAllAthleteActivities();
+    expect(result.completed).toBe(true);
+    expect(result.items).toHaveLength(605);
+    expect(urls).toEqual([
+      'https://www.strava.com/api/v3/athlete/activities?page=1&per_page=200',
+      `https://www.strava.com/api/v3/athlete/activities?before=${anchor1}&page=1&per_page=200`,
+      `https://www.strava.com/api/v3/athlete/activities?before=${anchor1}&page=2&per_page=200`,
+      `https://www.strava.com/api/v3/athlete/activities?before=${tOld}&page=1&per_page=200`,
+    ]);
+  });
+
+  it('migrates legacy integer cursors and handles malformed cursor values without throwing', () => {
+    const env = createAppsScriptEnv({
+      userProperties: {
+        'STRAVA_NEXT_PAGE_/athlete/activities': '3',
+        'STRAVA_NEXT_PAGE_/segments/123/all_efforts': '{not-valid-json',
+      },
+      fetchImpl: (url) => {
+        if (url === 'https://www.strava.com/api/v3/athlete/activities?page=3&per_page=200') {
+          return createHttpResponse(200, [makeRide(301)]);
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    expect(env.context.getPaginationCursor('/athlete/activities')).toEqual({ page: 3, before: null });
+    expect(env.context.getPaginationCursor('/segments/123/all_efforts')).toEqual({ page: 1, before: null });
+
+    const result = env.context.runAllRideProcessing();
+    expect(result.status).toBe('success');
+    expect(result.rideCount).toBe(1);
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBeUndefined();
+  });
+
+  it('keeps segment efforts page-based without a before parameter when paused', () => {
+    const page1 = Array.from({ length: 200 }, (_, i) => ({
+      ...makeEffort(i + 1),
+      start_date_local: new Date((1700000000 - i * 3600) * 1000).toISOString().replace(/\.000Z$/, 'Z'),
+    }));
+
+    const env = createAppsScriptEnv({
+      uiPromptResult: {
+        getSelectedButton: () => 'OK',
+        getResponseText: () => '4242',
+      },
+      fetchImpl: (url) => {
+        if (url === 'https://www.strava.com/api/v3/segments/4242/all_efforts?page=1&per_page=200') {
+          return createHttpResponse(200, page1, {
+            'X-RateLimit-Usage': '100,500',
+            'X-RateLimit-Limit': '100,1000',
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const result = env.context.runSegmentEffortProcessing();
+    expect(result.status).toBe('partial');
+    expect(result.nextCursor).toEqual({ page: 2, before: null });
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/segments/4242/all_efforts']).toBe(
+      JSON.stringify({ page: 2, before: null })
+    );
+  });
+});
+
+describe('backfill cursor reset, auth reset cleanup, and viewSyncStatus visibility', () => {
+  it('registers Reset backfill progress under Strava > Setup and clears all saved cursors with confirmation alert', () => {
+    const env = createAppsScriptEnv({
+      userProperties: {
+        'STRAVA_NEXT_PAGE_/athlete/activities': JSON.stringify({ page: 1, before: 1700000000 }),
+        'STRAVA_NEXT_PAGE_/segments/4242/all_efforts': JSON.stringify({ page: 2, before: null }),
+      },
+    });
+
+    env.context.onOpen();
+    expect(env.menuItems).toContainEqual({
+      menu: 'Setup',
+      caption: 'Reset backfill progress',
+      fnName: 'resetBackfillProgress',
+    });
+
+    const cleared = env.context.resetBackfillProgress();
+    expect(cleared).toBe(2);
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBeUndefined();
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/segments/4242/all_efforts']).toBeUndefined();
+    // Preserves non-cursor user properties.
+    expect(env.userProps.store.STRAVA_CLIENT_ID).toBe('client-id');
+    expect(env.uiAlerts[0]).toContain('Backfill progress has been reset.');
+
+    // Calling again when no cursors remain reports cleanly.
+    const clearedAgain = env.context.resetBackfillProgress();
+    expect(clearedAgain).toBe(0);
+    expect(env.uiAlerts[1]).toContain('No paused backfill progress was found.');
+  });
+
+  it('clears saved pagination cursors during resetStravaAuth', () => {
+    const env = createAppsScriptEnv({
+      userProperties: {
+        'STRAVA_NEXT_PAGE_/athlete/activities': JSON.stringify({ page: 1, before: 1700000000 }),
+        'STRAVA_NEXT_PAGE_/segments/99/all_efforts': '4',
+      },
+    });
+
+    env.context.resetStravaAuth();
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBeUndefined();
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/segments/99/all_efforts']).toBeUndefined();
+    expect(env.userProps.store.STRAVA_CLIENT_ID).toBe('client-id');
+    expect(env.uiAlerts[0]).toContain('Strava authorization has been reset.');
+  });
+
+  it('shows pending backfill status in viewSyncStatus even after runScheduledRideProcessing overwrites LAST_SYNC_STATUS to success', () => {
+    const baseEpoch = Math.floor(Date.parse('2025-05-01T00:00:00Z') / 1000);
+    const page1 = Array.from({ length: 200 }, (_, i) => {
+      const iso = new Date((baseEpoch - i * 3600) * 1000).toISOString().replace(/\.000Z$/, 'Z');
+      return { ...makeRide(1000 - i), start_date: iso, start_date_local: iso };
+    });
+
+    const env = createAppsScriptEnv({
+      rawDataSheet: null,
+      fetchImpl: (url) => {
+        if (url === 'https://www.strava.com/api/v3/athlete/activities?page=1&per_page=200') {
+          return createHttpResponse(200, page1, {
+            'X-RateLimit-Usage': '100,500',
+            'X-RateLimit-Limit': '100,1000',
+          });
+        }
+        if (url.includes('?after=')) {
+          return createHttpResponse(200, []);
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    // 1. Backfill pauses and saves a timestamp cursor.
+    const backfillResult = env.context.runAllRideProcessing();
+    expect(backfillResult.status).toBe('partial');
+    expect(env.scriptProps.store.LAST_SYNC_STATUS).toBe('partial');
+
+    // 2. Scheduled incremental sync runs and overwrites ScriptProperties LAST_SYNC_STATUS to 'success'.
+    const scheduledResult = env.context.runScheduledRideProcessing();
+    expect(scheduledResult.status).toBe('success');
+    expect(env.scriptProps.store.LAST_SYNC_STATUS).toBe('success');
+    expect(env.scriptProps.store.LAST_SYNC_MODE).toBe('scheduled');
+
+    // 3. viewSyncStatus still surfaces the unfinished backfill from UserProperties.
+    env.context.viewSyncStatus();
+    const statusMessage = env.uiAlerts[env.uiAlerts.length - 1];
+    expect(statusMessage).toContain('Status: success');
+    expect(statusMessage).toContain('Backfill status: Paused on /athlete/activities');
+    expect(statusMessage).toContain('Strava > Setup > Get all rides');
+    expect(statusMessage).toContain('Strava > Setup > Reset backfill progress');
+
+    // 4. After resetting backfill progress, viewSyncStatus no longer shows Backfill status.
+    env.context.resetBackfillProgress();
+    env.context.viewSyncStatus();
+    const clearedStatusMessage = env.uiAlerts[env.uiAlerts.length - 1];
+    expect(clearedStatusMessage).not.toContain('Backfill status:');
   });
 });
 
