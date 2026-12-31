@@ -111,32 +111,32 @@ You can create all four roll-up tabs automatically via **Strava > Setup > Create
 
 ### `monthly_data`
 
-Put months formatted as `YYYY-MM` (e.g., `2025-01`) in column `A` starting at `A2`:
+Format column `A` as **Plain text** (`Format > Number > Plain text`) so entries like `2025-01` display cleanly instead of being converted to dates, then put months formatted as `YYYY-MM` (e.g., `2025-01`) in column `A` starting at `A2`:
 
 ```excel
 // Rides by month (B2)
-=COUNTIF(raw_data!A:A, "*"&A2&"*")
+=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)))
 
 // Distance in miles by month (C2)
-=SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!D:D)
+=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$D$2:$D)
 
 // Elevation in feet by month (D2)
-=SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!E:E)
+=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$E$2:$E)
 ```
 
 ### `yearly_data`
 
-Put years formatted as `YYYY` (e.g., `2025`) in column `A` starting at `A2`:
+Format column `A` as **Plain text** (`Format > Number > Plain text`) so entries like `2025` display cleanly, then put years formatted as `YYYY` (e.g., `2025`) in column `A` starting at `A2`:
 
 ```excel
 // Rides by year (B2)
-=COUNTIF(raw_data!A:A, "*"&A2&"*")
+=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)))
 
 // Distance in miles by year (C2)
-=SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!D:D)
+=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$D$2:$D)
 
 // Elevation in feet by year (D2)
-=SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!E:E)
+=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$E$2:$E)
 ```
 
 ### `gear_data`

@@ -30,43 +30,55 @@ function createPropertiesStore(initial = {}) {
 
 function createMockSheet(name, initialRows = [['Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)', 'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate', 'Gear ID', 'Athlete Count']]) {
   const rows = initialRows.map((r) => [...r]);
+  const numberFormats = [];
   return {
     name,
     rows,
+    numberFormats,
     getLastRow: vi.fn(() => rows.length),
     getLastColumn: vi.fn(() => rows.reduce((max, r) => Math.max(max, r.length), 0)),
-    getRange: vi.fn((row, col, numRows = 1, numCols = 1) => ({
-      getValue: vi.fn(() => (rows[row - 1] && rows[row - 1][col - 1] !== undefined ? rows[row - 1][col - 1] : '')),
-      getValues: vi.fn(() => {
-        const result = [];
-        for (let i = 0; i < numRows; i++) {
-          const sourceRow = rows[row - 1 + i] || [];
-          const outRow = [];
-          for (let j = 0; j < numCols; j++) {
-            const val = sourceRow[col - 1 + j];
-            outRow.push(val === undefined ? '' : val);
+    getRange: vi.fn((row, col, numRows = 1, numCols = 1) => {
+      const range = {
+        getValue: vi.fn(() => (rows[row - 1] && rows[row - 1][col - 1] !== undefined ? rows[row - 1][col - 1] : '')),
+        getValues: vi.fn(() => {
+          const result = [];
+          for (let i = 0; i < numRows; i++) {
+            const sourceRow = rows[row - 1 + i] || [];
+            const outRow = [];
+            for (let j = 0; j < numCols; j++) {
+              const val = sourceRow[col - 1 + j];
+              outRow.push(val === undefined ? '' : val);
+            }
+            result.push(outRow);
           }
-          result.push(outRow);
-        }
-        return result;
-      }),
-      setValues: vi.fn((values) => {
-        for (let i = 0; i < values.length; i++) {
-          const rowIdx = row - 1 + i;
-          if (!rows[rowIdx]) {
-            rows[rowIdx] = [];
-          }
-          for (let j = 0; j < values[i].length; j++) {
-            rows[rowIdx][col - 1 + j] = values[i][j];
-          }
-          for (let k = 0; k < rows[rowIdx].length; k++) {
-            if (rows[rowIdx][k] === undefined) {
-              rows[rowIdx][k] = '';
+          return result;
+        }),
+        setValues: vi.fn((values) => {
+          for (let i = 0; i < values.length; i++) {
+            const rowIdx = row - 1 + i;
+            if (!rows[rowIdx]) {
+              rows[rowIdx] = [];
+            }
+            for (let j = 0; j < values[i].length; j++) {
+              rows[rowIdx][col - 1 + j] = values[i][j];
+            }
+            for (let k = 0; k < rows[rowIdx].length; k++) {
+              if (rows[rowIdx][k] === undefined) {
+                rows[rowIdx][k] = '';
+              }
             }
           }
-        }
-      }),
-    })),
+        }),
+        setNumberFormat: vi.fn((format) => {
+          numberFormats.push({
+            range: typeof row === 'string' ? row : { row, col, numRows, numCols },
+            format,
+          });
+          return range;
+        }),
+      };
+      return range;
+    }),
     setFrozenRows: vi.fn(),
   };
 }
@@ -1125,5 +1137,100 @@ describe('UTC sync cursor, fallback scan, chronological backfill sorting, and in
 
     const expectedFinalEpoch = baseEpoch + 425 * 3600;
     expect(env.docProps.store.LAST_RIDE_UTC_EPOCH).toBe(String(expectedFinalEpoch));
+  });
+});
+
+describe('setupRollupSheets date-safe formulas and text formatting', () => {
+  it('creates monthly_data and yearly_data with date-safe SUMPRODUCT formulas and plain text column A formatting', () => {
+    const env = createAppsScriptEnv();
+
+    env.context.setupRollupSheets();
+
+    const monthly = env.sheets.monthly_data;
+    expect(monthly).toBeDefined();
+    expect(monthly.rows).toEqual([
+      ['Month (YYYY-MM)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
+      [
+        '',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7))))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$D$2:$D))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$E$2:$E))',
+      ],
+    ]);
+    expect(monthly.numberFormats).toEqual([{ range: 'A2:A', format: '@' }]);
+    expect(monthly.setFrozenRows).toHaveBeenCalledWith(1);
+
+    const yearly = env.sheets.yearly_data;
+    expect(yearly).toBeDefined();
+    expect(yearly.rows).toEqual([
+      ['Year (YYYY)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
+      [
+        '',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2))))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$D$2:$D))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$E$2:$E))',
+      ],
+    ]);
+    expect(yearly.numberFormats).toEqual([{ range: 'A2:A', format: '@' }]);
+    expect(yearly.setFrozenRows).toHaveBeenCalledWith(1);
+  });
+
+  it('keeps gear_data and friends_data formulas unchanged without applying @ number format', () => {
+    const env = createAppsScriptEnv();
+
+    env.context.setupRollupSheets();
+
+    const gear = env.sheets.gear_data;
+    expect(gear).toBeDefined();
+    expect(gear.rows).toEqual([
+      ['Gear ID', 'Gear Name', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
+      [
+        '',
+        '',
+        '=IF(A2="", "", COUNTIF(raw_data!K:K, A2))',
+        '=IF(A2="", "", SUMIF(raw_data!K:K, A2, raw_data!D:D))',
+        '=IF(A2="", "", SUMIF(raw_data!K:K, A2, raw_data!E:E))',
+      ],
+    ]);
+    expect(gear.numberFormats).toEqual([]);
+    expect(gear.setFrozenRows).toHaveBeenCalledWith(1);
+
+    const friends = env.sheets.friends_data;
+    expect(friends).toBeDefined();
+    expect(friends.rows).toEqual([
+      ['Friend Name', 'Rides', 'Distance (mi)'],
+      [
+        '',
+        '=IF(A2="", "", COUNTIF(raw_data!M:M, "*"&A2&"*"))',
+        '=IF(A2="", "", SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D))',
+      ],
+    ]);
+    expect(friends.numberFormats).toEqual([]);
+    expect(friends.setFrozenRows).toHaveBeenCalledWith(1);
+  });
+
+  it('skips existing roll-up tabs without overwriting them and reports created and skipped tabs', () => {
+    const env = createAppsScriptEnv();
+    const existingMonthly = createMockSheet('monthly_data', [['Custom Month Header'], ['2025-01', 10]]);
+    const existingGear = createMockSheet('gear_data', [['Custom Gear Header']]);
+    env.sheets.monthly_data = existingMonthly;
+    env.sheets.gear_data = existingGear;
+
+    env.context.setupRollupSheets();
+
+    expect(existingMonthly.rows).toEqual([['Custom Month Header'], ['2025-01', 10]]);
+    expect(existingMonthly.numberFormats).toEqual([]);
+    expect(existingMonthly.setFrozenRows).not.toHaveBeenCalled();
+
+    expect(existingGear.rows).toEqual([['Custom Gear Header']]);
+    expect(existingGear.numberFormats).toEqual([]);
+
+    expect(env.sheets.yearly_data).toBeDefined();
+    expect(env.sheets.yearly_data.numberFormats).toEqual([{ range: 'A2:A', format: '@' }]);
+    expect(env.sheets.friends_data).toBeDefined();
+
+    expect(env.uiAlerts).toHaveLength(1);
+    expect(env.uiAlerts[0]).toContain('Created roll-up sheets: yearly_data, friends_data.');
+    expect(env.uiAlerts[0]).toContain('Skipped existing sheets: monthly_data, gear_data.');
   });
 });
