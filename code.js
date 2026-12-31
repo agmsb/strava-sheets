@@ -278,21 +278,23 @@ function setupRollupSheets() {
     {
       name: 'monthly_data',
       headers: ['Month (YYYY-MM)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
+      columnANumberFormat: '@',
       starterRow: [
         '',
-        '=IF(A2="", "", COUNTIF(raw_data!A:A, "*"&A2&"*"))',
-        '=IF(A2="", "", SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!D:D))',
-        '=IF(A2="", "", SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!E:E))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7))))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$D$2:$D))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$E$2:$E))',
       ],
     },
     {
       name: 'yearly_data',
       headers: ['Year (YYYY)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
+      columnANumberFormat: '@',
       starterRow: [
         '',
-        '=IF(A2="", "", COUNTIF(raw_data!A:A, "*"&A2&"*"))',
-        '=IF(A2="", "", SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!D:D))',
-        '=IF(A2="", "", SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!E:E))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2))))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$D$2:$D))',
+        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$E$2:$E))',
       ],
     },
     {
@@ -329,6 +331,9 @@ function setupRollupSheets() {
     const sheet = spreadsheet.insertSheet(def.name);
     sheet.getRange(1, 1, 1, def.headers.length).setValues([def.headers]);
     sheet.getRange(2, 1, 1, def.starterRow.length).setValues([def.starterRow]);
+    if (def.columnANumberFormat) {
+      sheet.getRange('A2:A').setNumberFormat(def.columnANumberFormat);
+    }
     sheet.setFrozenRows(1);
     created.push(def.name);
   });
