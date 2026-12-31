@@ -19,7 +19,7 @@ Own your Strava ride data using everyone's favorite database: Google Sheets.
    - `code.js` — adds the `Strava` menu, setup wizard, ride/segment importers, menu-managed scheduled sync, and roll-up sheet generator.
 5. Save the project and reload your Google Sheet. A **Strava** menu will appear in the toolbar.
 
-> **Tip (`clasp` users):** You can also push `appsscript.json`, `code.js`, and `oauth.js` directly into a bound Apps Script project using `@google/clasp`.
+> **Tip (`clasp` users):** You can also push directly into a bound Apps Script project using `@google/clasp`. The root `.claspignore` allowlist limits `clasp push` to `appsscript.json`, `code.js`, and `oauth.js` (excluding local test and tooling files).
 
 ### 2. Create a Strava API application
 

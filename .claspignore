@@ -1,0 +1,7 @@
+# Ignore all files by default
+**/**
+
+# Allowlist only Apps Script manifest and source files
+!appsscript.json
+!code.js
+!oauth.js
