@@ -2,7 +2,7 @@ const API_BASE_URL = 'https://www.strava.com/api/v3';
 const METERS_TO_MILES = 0.000621371;
 const METERS_TO_FEET = 3.28084;
 const M_PER_S_TO_MPH = 2.23694;
-const PT_OFFSET_SECONDS = 25200;
+const LAST_RIDE_UTC_EPOCH_KEY = 'LAST_RIDE_UTC_EPOCH';
 const SCHEDULED_RIDE_SYNC_HANDLER = 'runScheduledRideProcessing';
 const SYNC_LOCK_TIMEOUT_MS = 0;
 const STRAVA_PER_PAGE = 200;
@@ -45,9 +45,14 @@ const CONFIG = {
   rides: {
     sheetName: 'raw_data',
     fetcher: () => stravaApi.fetchAthleteActivities(),
-    formatter: (activities) => (Array.isArray(activities) ? activities : [])
-      .filter(Boolean)
-      .map(formatRideData),
+    formatter: (response) => {
+      const activities = Array.isArray(response)
+        ? response
+        : (response && Array.isArray(response.items) ? response.items : []);
+      return activities
+        .filter(Boolean)
+        .map(formatRideData);
+    },
   },
   allRides: {
     sheetName: 'raw_data',
@@ -616,6 +621,19 @@ function processData(config, options = {}) {
       ? writeDataToSheet(config.sheetName, formattedData, interactive)
       : 0;
 
+    if (config.sheetName === 'raw_data') {
+      const fetchedActivities = Array.isArray(rawData)
+        ? rawData
+        : (rawData && Array.isArray(rawData.items) ? rawData.items : []);
+      const shouldUpdateUtcCursor = !isPaginated || rawData.completed || rawData.endpoint === '/athlete/activities';
+      if (shouldUpdateUtcCursor) {
+        const maxUtcEpoch = getMaxActivityUtcEpoch(fetchedActivities);
+        if (maxUtcEpoch > 0) {
+          saveLastRideEpoch(maxUtcEpoch);
+        }
+      }
+    }
+
     if (isPaginated) {
       if (rawData.completed) {
         clearPaginationCursor(rawData.endpoint);
@@ -842,56 +860,148 @@ function writeDataToSheet(sheetName, data, interactive = true) {
   return rowsToAppend.length;
 }
 
-// Fetches the epoch time from your last ride.
+// Reads the stored maximum synced UTC ride epoch from document properties, or null if unset/invalid.
+function getStoredLastRideEpoch() {
+  const raw = PropertiesService.getDocumentProperties().getProperty(LAST_RIDE_UTC_EPOCH_KEY);
+  if (raw === null || raw === undefined || String(raw).trim() === '') {
+    return null;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+}
+
+// Saves a newer maximum synced UTC ride epoch to document properties without moving backward.
+function saveLastRideEpoch(epochSeconds) {
+  const numeric = Number(epochSeconds);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return;
+  }
+  const normalized = Math.floor(numeric);
+  const existing = getStoredLastRideEpoch();
+  if (existing !== null && normalized <= existing) {
+    return;
+  }
+  PropertiesService.getDocumentProperties().setProperty(LAST_RIDE_UTC_EPOCH_KEY, String(normalized));
+}
+
+// Computes the maximum valid UTC start_date epoch (in seconds) across a list of Strava activities.
+function getMaxActivityUtcEpoch(activities) {
+  if (!Array.isArray(activities) || activities.length === 0) {
+    return 0;
+  }
+  let maxEpoch = 0;
+  for (let i = 0; i < activities.length; i++) {
+    const activity = activities[i];
+    if (!activity || !activity.start_date) {
+      continue;
+    }
+    const epoch = convertToEpoch(activity.start_date);
+    if (epoch > maxEpoch) {
+      maxEpoch = epoch;
+    }
+  }
+  return maxEpoch;
+}
+
+// Returns a new array of activities stably sorted ascending (oldest-first) by UTC start_date.
+function sortActivitiesByUtcStartDateAsc(activities) {
+  if (!Array.isArray(activities) || activities.length <= 1) {
+    return Array.isArray(activities) ? [...activities] : [];
+  }
+  return activities
+    .map((activity, index) => ({
+      activity,
+      index,
+      epoch: activity ? convertToEpoch(activity.start_date || activity.start_date_local) : 0,
+    }))
+    .sort((a, b) => {
+      if (a.epoch !== b.epoch) {
+        return a.epoch - b.epoch;
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.activity);
+}
+
+// Fetches the UTC epoch time (seconds) from the stored cursor or falls back to scanning column A of raw_data.
 function getLastRideEpoch() {
+  const storedEpoch = getStoredLastRideEpoch();
+  if (storedEpoch !== null) {
+    return storedEpoch;
+  }
+
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('raw_data');
-  
+
   // If sheet doesn't exist or has only a header, fetch all activities.
   if (!sheet || sheet.getLastRow() <= 1) {
     Logger.log('No activities found. Defaulting to fetch all activities.');
     return 0;
   }
 
-  const lastRow = sheet.getLastRow();
-  const lastDateString = sheet.getRange(lastRow, 1).getValue();
-  const lastEpoch = convertToEpoch(lastDateString);
+  const dateValues = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
+  let maxEpoch = 0;
+  for (let i = 0; i < dateValues.length; i++) {
+    const epoch = convertToEpoch(dateValues[i][0]);
+    if (epoch > maxEpoch) {
+      maxEpoch = epoch;
+    }
+  }
 
-  // Adjust for PT.
-  return lastEpoch + PT_OFFSET_SECONDS
-;
+  return maxEpoch;
 }
 
-// Converts a date string to epoch time.
-function convertToEpoch(dateString) {
-  if (!dateString) return 0;
-  
-  const milliseconds = Date.parse(dateString);
+// Converts a Date object or date string to UTC epoch time in whole seconds.
+function convertToEpoch(dateValue) {
+  if (!dateValue) return 0;
+
+  let milliseconds;
+  if (
+    (dateValue instanceof Date || Object.prototype.toString.call(dateValue) === '[object Date]') &&
+    typeof dateValue.getTime === 'function'
+  ) {
+    milliseconds = dateValue.getTime();
+  } else {
+    milliseconds = Date.parse(dateValue);
+  }
 
   // Return epoch in seconds, or 0 if parsing fails.
-  return isNaN(milliseconds) ? 0 : milliseconds / 1000;
+  return Number.isFinite(milliseconds) && milliseconds > 0 ? Math.floor(milliseconds / 1000) : 0;
 }
 
 const stravaApi = {
   _lastRateLimit: null,
 
-  // Fetches any activities after the last recorded activity.
-  fetchAthleteActivities() {
+  // Fetches all activities after the last recorded activity using the checkpointed paginated fetcher.
+  fetchAthleteActivities(options = {}) {
     const lastRideEpoch = getLastRideEpoch();
-    const endpoint = `/athlete/activities?after=${lastRideEpoch}&per_page=${STRAVA_PER_PAGE}`;
-    return this._fetch(endpoint);
+    const baseEndpoint = `/athlete/activities?after=${lastRideEpoch}`;
+    const result = this._fetchAllPages(baseEndpoint, options);
+    const sortedItems = sortActivitiesByUtcStartDateAsc(result.items);
+    Logger.log(
+      `Finished fetching ${baseEndpoint}. Activities fetched: ${sortedItems.length} ` +
+      `(completed: ${result.completed}, stopReason: ${result.stopReason}` +
+      `${result.nextPage ? `, nextPage: ${result.nextPage}` : ''})`
+    );
+    return {
+      ...result,
+      items: sortedItems,
+      endpoint: baseEndpoint,
+    };
   },
 
   // Fetches all activities from the user's Strava history using the checkpointed paginated fetcher.
   fetchAllAthleteActivities(options = {}) {
     const baseEndpoint = '/athlete/activities';
     const result = this._fetchAllPages(baseEndpoint, options);
+    const sortedItems = sortActivitiesByUtcStartDateAsc(result.items);
     Logger.log(
-      `Finished fetching ${baseEndpoint}. Activities fetched: ${result.items.length} ` +
+      `Finished fetching ${baseEndpoint}. Activities fetched: ${sortedItems.length} ` +
       `(completed: ${result.completed}, stopReason: ${result.stopReason}` +
       `${result.nextPage ? `, nextPage: ${result.nextPage}` : ''})`
     );
     return {
       ...result,
+      items: sortedItems,
       endpoint: baseEndpoint,
     };
   },
@@ -934,7 +1044,8 @@ const stravaApi = {
         };
       }
 
-      const endpoint = `${baseEndpoint}?page=${page}&per_page=${perPage}`;
+      const separator = baseEndpoint.includes('?') ? '&' : '?';
+      const endpoint = `${baseEndpoint}${separator}page=${page}&per_page=${perPage}`;
       Logger.log(`Fetching page ${page} for ${baseEndpoint}...`);
 
       let items;
