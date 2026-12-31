@@ -35,22 +35,110 @@ const CONFIG = {
 
 // Creates menu and sub-menus for users in Google Sheets.
 function onOpen() {
-  SpreadsheetApp.getUi()
+  const sheetUi = SpreadsheetApp.getUi();
+  sheetUi
     .createMenu('Strava')
     .addSubMenu(
-      SpreadsheetApp.getUi()
+      sheetUi
         .createMenu('Setup')
+        .addItem('Configure Strava API', 'configureStravaApi')
+        .addItem('Authorize Strava', 'authorizeStrava')
         .addItem('Create rides sheet', 'setupRidesSheet')
+        .addItem('Create roll-up sheets', 'setupRollupSheets')
         .addItem('Get all rides', 'runAllRideProcessing')
+        .addSeparator()
+        .addItem('Reset Strava authorization', 'resetStravaAuth')
     )
     .addSeparator()
     .addSubMenu(
-      SpreadsheetApp.getUi()
+      sheetUi
         .createMenu('Update')
         .addItem('Get new rides', 'runRideProcessing')
         .addItem('Get segment efforts', 'runSegmentEffortProcessing')
     )
     .addToUi();
+}
+
+// Prompts for Strava Client ID and Client Secret and stores them in user properties.
+function configureStravaApi() {
+  const sheetUi = SpreadsheetApp.getUi();
+
+  const clientIdPrompt = sheetUi.prompt(
+    'Configure Strava API (1/2)',
+    'Enter your Strava Client ID (from https://www.strava.com/settings/api):',
+    sheetUi.ButtonSet.OK_CANCEL
+  );
+  if (clientIdPrompt.getSelectedButton() !== sheetUi.Button.OK) {
+    return;
+  }
+
+  const clientId = clientIdPrompt.getResponseText().trim();
+  if (!clientId) {
+    ui.alert('Client ID cannot be empty. Run "Strava > Setup > Configure Strava API" to try again.');
+    return;
+  }
+
+  const clientSecretPrompt = sheetUi.prompt(
+    'Configure Strava API (2/2)',
+    'Enter your Strava Client Secret (stored privately in your Google user properties):',
+    sheetUi.ButtonSet.OK_CANCEL
+  );
+  if (clientSecretPrompt.getSelectedButton() !== sheetUi.Button.OK) {
+    return;
+  }
+
+  const clientSecret = clientSecretPrompt.getResponseText().trim();
+  if (!clientSecret) {
+    ui.alert('Client Secret cannot be empty. Run "Strava > Setup > Configure Strava API" to try again.');
+    return;
+  }
+
+  saveStravaCredentials(clientId, clientSecret);
+
+  const redirectUri = getStravaRedirectUri();
+  ui.alert(
+    'Strava API credentials saved privately to your Google user properties.\n\n' +
+    'In your Strava API settings, set "Authorization Callback Domain" to: script.google.com\n' +
+    `Redirect URI: ${redirectUri}\n\n` +
+    'Next step: run "Strava > Setup > Authorize Strava" to connect your Strava account.'
+  );
+}
+
+// Starts the Strava OAuth authorization flow or reports existing access.
+function authorizeStrava() {
+  if (!hasStravaCredentials()) {
+    ui.showMissingCredentialsDialog();
+    return;
+  }
+
+  const service = getStravaService();
+  if (service.hasAccess()) {
+    ui.alert(
+      'Strava is already authorized.\n\n' +
+      'Next step: run "Strava > Setup > Create rides sheet" (if needed) and "Strava > Setup > Get all rides", ' +
+      'or run "Strava > Setup > Reset Strava authorization" to reconnect.'
+    );
+    return;
+  }
+
+  ui.logAuthorizationUrl(service.getAuthorizationUrl());
+}
+
+// Clears stored Strava OAuth tokens so the user can re-authorize cleanly.
+function resetStravaAuth() {
+  if (!hasStravaCredentials()) {
+    ui.alert(
+      'No Strava API credentials are configured yet.\n\n' +
+      'Next step: run "Strava > Setup > Configure Strava API" to enter your Client ID and Client Secret.'
+    );
+    return;
+  }
+
+  getStravaService().reset();
+  ui.alert(
+    'Strava authorization has been reset.\n\n' +
+    'Next step: run "Strava > Setup > Authorize Strava" to reconnect your Strava account.'
+  );
 }
 
 // Create raw_data sheet if it doesn't exist.
@@ -59,7 +147,7 @@ function setupRidesSheet() {
   const sheetName = 'raw_data';
 
   if (spreadsheet.getSheetByName(sheetName)) {
-    ui.alert(`The sheet "${sheetName}" already exists.`);
+    ui.alert(`The sheet "${sheetName}" already exists. Next step: run "Strava > Setup > Get all rides" or "Strava > Update > Get new rides".`);
     return;
   }
 
@@ -73,7 +161,87 @@ function setupRidesSheet() {
   sheet.getRange(1, 1, headers.length, headers[0].length).setValues(headers);
   sheet.setFrozenRows(1); // Freeze the header row for better usability
 
-  ui.alert(`Successfully created the "${sheetName}" sheet with headers.`);
+  ui.alert(`Successfully created the "${sheetName}" sheet with headers.\n\nNext step: run "Strava > Setup > Get all rides" to import your ride history.`);
+}
+
+// Creates optional roll-up sheets with starter formulas referencing raw_data.
+function setupRollupSheets() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const rollupDefinitions = [
+    {
+      name: 'monthly_data',
+      headers: ['Month (YYYY-MM)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
+      starterRow: [
+        '',
+        '=IF(A2="", "", COUNTIF(raw_data!A:A, "*"&A2&"*"))',
+        '=IF(A2="", "", SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!D:D))',
+        '=IF(A2="", "", SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!E:E))',
+      ],
+    },
+    {
+      name: 'yearly_data',
+      headers: ['Year (YYYY)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
+      starterRow: [
+        '',
+        '=IF(A2="", "", COUNTIF(raw_data!A:A, "*"&A2&"*"))',
+        '=IF(A2="", "", SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!D:D))',
+        '=IF(A2="", "", SUMIF(raw_data!A:A, "*"&A2&"*", raw_data!E:E))',
+      ],
+    },
+    {
+      name: 'gear_data',
+      headers: ['Gear ID', 'Gear Name', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
+      starterRow: [
+        '',
+        '',
+        '=IF(A2="", "", COUNTIF(raw_data!K:K, A2))',
+        '=IF(A2="", "", SUMIF(raw_data!K:K, A2, raw_data!D:D))',
+        '=IF(A2="", "", SUMIF(raw_data!K:K, A2, raw_data!E:E))',
+      ],
+    },
+    {
+      name: 'friends_data',
+      headers: ['Friend Name', 'Rides', 'Distance (mi)'],
+      starterRow: [
+        '',
+        '=IF(A2="", "", COUNTIF(raw_data!M:M, "*"&A2&"*"))',
+        '=IF(A2="", "", SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D))',
+      ],
+    },
+  ];
+
+  const created = [];
+  const skipped = [];
+
+  rollupDefinitions.forEach((def) => {
+    if (spreadsheet.getSheetByName(def.name)) {
+      skipped.push(def.name);
+      return;
+    }
+
+    const sheet = spreadsheet.insertSheet(def.name);
+    sheet.getRange(1, 1, 1, def.headers.length).setValues([def.headers]);
+    sheet.getRange(2, 1, 1, def.starterRow.length).setValues([def.starterRow]);
+    sheet.setFrozenRows(1);
+    created.push(def.name);
+  });
+
+  const parts = [];
+  if (created.length > 0) {
+    parts.push(`Created roll-up sheets: ${created.join(', ')}.`);
+  }
+  if (skipped.length > 0) {
+    parts.push(`Skipped existing sheets: ${skipped.join(', ')}.`);
+  }
+
+  const hasRawData = Boolean(spreadsheet.getSheetByName('raw_data'));
+  parts.push(
+    hasRawData
+      ? 'Next step: enter values in column A (e.g., 2025-01, 2025, Gear ID, or Friend Name) and copy row 2 formulas down.'
+      : 'Next step: run "Strava > Setup > Create rides sheet" to create raw_data before importing rides.'
+  );
+
+  ui.alert(parts.join('\n\n'));
 }
 
 // Entry for processing and writing rides data.
@@ -93,9 +261,30 @@ function runSegmentEffortProcessing() {
 
 // Fetch, format, and write data to a sheet.
 function processData(config) {
+  if (!hasStravaCredentials()) {
+    ui.showMissingCredentialsDialog();
+    return;
+  }
+
   const service = getStravaService();
   if (!service.hasAccess()) {
     return ui.logAuthorizationUrl(service.getAuthorizationUrl());
+  }
+
+  const targetSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(config.sheetName);
+  if (!targetSheet) {
+    if (config.sheetName === 'raw_data') {
+      ui.alert(
+        'The "raw_data" sheet does not exist yet.\n\n' +
+        'Next step: run "Strava > Setup > Create rides sheet" before importing rides.'
+      );
+    } else {
+      ui.alert(
+        `The "${config.sheetName}" sheet does not exist yet.\n\n` +
+        `Next step: create a sheet named "${config.sheetName}" and then re-run this menu item.`
+      );
+    }
+    return;
   }
 
   const rawData = config.fetcher();
@@ -142,6 +331,13 @@ function formatSegmentEffortData(efforts, segmentId) {
 // Writes data to sheet.
 function writeDataToSheet(sheetName, data) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
+  if (!sheet) {
+    const nextStep = sheetName === 'raw_data'
+      ? 'run "Strava > Setup > Create rides sheet"'
+      : `create a sheet named "${sheetName}"`;
+    ui.alert(`Cannot write data because the "${sheetName}" sheet is missing.\n\nNext step: ${nextStep} and try again.`);
+    return;
+  }
   sheet.getRange(sheet.getLastRow() + 1, 1, data.length, data[0].length).setValues(data);
 }
 
@@ -241,6 +437,77 @@ const stravaApi = {
     }
 
     Logger.log(`API request failed for ${endpoint} with status ${responseCode}: ${response.getContentText()}`);
+    if (responseCode === 401) {
+      ui.alert(
+        'Strava rejected the current authorization token (HTTP 401).\n\n' +
+        'Next step: run "Strava > Setup > Reset Strava authorization" and then "Strava > Setup > Authorize Strava".'
+      );
+    }
     return null;
   }
+};
+
+const ui = {
+  // Prompt users for a segment ID when getting segment efforts.
+  promptForSegmentId() {
+    const sheetUi = SpreadsheetApp.getUi();
+    const result = sheetUi.prompt(
+      'Enter a Strava segment ID',
+      'You can get a segment ID by looking at its Strava URL: https://strava.com/segments/{segmentId}',
+      sheetUi.ButtonSet.OK_CANCEL
+    );
+    const button = result.getSelectedButton();
+    const segmentId = result.getResponseText().trim();
+
+    return (button === sheetUi.Button.OK && segmentId) ? segmentId : null;
+  },
+
+  // Shows a pop-up alert box in the spreadsheet.
+  alert(message) {
+    SpreadsheetApp.getUi().alert(message);
+  },
+
+  // Guides users to configure Strava API credentials before syncing or authorizing.
+  showMissingCredentialsDialog() {
+    this.alert(
+      'Strava API credentials are not configured yet.\n\n' +
+      'Next step: open "Strava > Setup > Configure Strava API" to enter your Strava Client ID and Client Secret.'
+    );
+  },
+
+  // Displays the Apps Script redirect URI and Strava authorization URL in a modal dialog.
+  logAuthorizationUrl(url) {
+    const redirectUri = getStravaRedirectUri();
+    Logger.log(`App has no access. Redirect URI: ${redirectUri}`);
+    Logger.log(`Please authorize here: ${url}`);
+
+    const safeUrl = this._escapeHtml(url);
+    const safeRedirectUri = this._escapeHtml(redirectUri);
+
+    const html = HtmlService.createHtmlOutput(
+      '<div style="font-family: Arial, sans-serif; font-size: 13px; line-height: 1.5; padding: 4px;">' +
+        '<p><strong>Step 1:</strong> In your <a href="https://www.strava.com/settings/api" target="_blank" rel="noopener noreferrer">Strava API Settings</a>, make sure <strong>Authorization Callback Domain</strong> is set to <code>script.google.com</code>.</p>' +
+        '<p><strong>Apps Script Redirect URI:</strong><br>' +
+        `<input type="text" readonly value="${safeRedirectUri}" style="width: 100%; box-sizing: border-box; padding: 6px; font-family: monospace; font-size: 12px;" onclick="this.select()"></p>` +
+        '<p><strong>Step 2:</strong> Authorize Strava access:<br>' +
+        `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; margin: 6px 0; padding: 8px 14px; background: #fc4c02; color: #ffffff; text-decoration: none; border-radius: 4px; font-weight: bold;">Authorize with Strava</a></p>` +
+        '<p>Or copy and paste this Authorization URL:<br>' +
+        `<input type="text" readonly value="${safeUrl}" style="width: 100%; box-sizing: border-box; padding: 6px; font-family: monospace; font-size: 12px;" onclick="this.select()"></p>` +
+        '<p><strong>Step 3:</strong> After Strava confirms authorization, close that tab and run <strong>Strava &gt; Setup &gt; Get all rides</strong> (or <strong>Strava &gt; Update &gt; Get new rides</strong>).</p>' +
+      '</div>'
+    )
+      .setWidth(520)
+      .setHeight(330);
+
+    SpreadsheetApp.getUi().showModalDialog(html, 'Authorize Strava');
+  },
+
+  _escapeHtml(value) {
+    return String(value || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  },
 };
