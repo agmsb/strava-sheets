@@ -43,12 +43,12 @@ Own your Strava ride data using everyone's favorite database: Google Sheets.
 2. Click **Authorize with Strava** (or copy the Authorization URL) in the dialog and approve `activity:read_all` access.
 3. Once you see **"Success! Strava is now authorized."**, close the browser tab and return to your Google Sheet.
 
-### 5. Create sheets and import rides
+### 5. Create sheets and import activities
 
-1. Select **Strava > Setup > Create rides sheet** to create the `raw_data` tab with its 12-column header schema.
+1. *(Optional)* Select **Strava > Setup > Create rides sheet** to create `raw_data` with its 14-column header schema, or **Strava > Setup > Create segment efforts sheet** to create `segment_effort_data` with its 4-column header schema. (Syncing into a blank spreadsheet also auto-creates the target sheet with frozen headers, and upgrades existing legacy sheets in place.)
 2. *(Optional)* Select **Strava > Setup > Create roll-up sheets** to create `monthly_data`, `yearly_data`, `gear_data`, and `friends_data` with starter formulas.
-3. Select **Strava > Setup > Get all rides** to import your full Strava ride history into `raw_data`.
-4. Going forward, use **Strava > Update > Get new rides** to append only rides recorded after the latest entry in `raw_data`, or **Strava > Update > Get segment efforts** to import efforts for a specific segment ID.
+3. Select **Strava > Setup > Get all rides** to import your full multi-sport Strava activity history into `raw_data` (existing rows are deduplicated automatically).
+4. Going forward, use **Strava > Update > Get new rides** to append only new activities recorded after the latest entry in `raw_data`, or **Strava > Update > Get segment efforts** to import deduplicated efforts for a specific segment ID.
 
 ### 6. Enable automatic background syncing (optional)
 
@@ -73,24 +73,35 @@ If you rotate your Strava Client Secret, change scopes, or encounter a `401` aut
 
 ## `raw_data` Column Schema
 
-`Strava > Setup > Create rides sheet` creates `raw_data` with the following 12 columns aligned with `setupRidesSheet` and `formatRideData` in `code.js`:
+`Strava > Setup > Create rides sheet` (and automatic sheet initialization) creates `raw_data` with the following 14 columns aligned with `setupRidesSheet` and `formatRideData` in `code.js`. Columns `A` through `L` remain unchanged for existing roll-up formulas and Looker Studio dashboards, while columns `M` and `N` provide stable IDs and multi-sport labels:
 
 | Column | Header | Description / Units |
 | --- | --- | --- |
 | `A` | `Date` | Local activity start timestamp (`start_date_local`) |
-| `B` | `Name` | Ride title |
-| `C` | `Time (min)` | Moving time in minutes |
-| `D` | `Distance (mi)` | Distance in miles |
-| `E` | `Elevation (ft)` | Total elevation gain in feet |
-| `F` | `Avg Speed (mph)` | Average speed in mph |
-| `G` | `Max Speed (mph)` | Max speed in mph |
-| `H` | `Kilojoules` | Work output in kilojoules |
-| `I` | `Avg Heart Rate` | Average heart rate (bpm) |
-| `J` | `Max Heart Rate` | Max heart rate (bpm) |
-| `K` | `Gear ID` | Strava gear identifier (e.g., `b7595586`) |
-| `L` | `Athlete Count` | Number of athletes on the ride |
+| `B` | `Name` | Activity title |
+| `C` | `Time (min)` | Moving time in minutes (rounded to 2 decimal places) |
+| `D` | `Distance (mi)` | Distance in miles (rounded to 2 decimal places) |
+| `E` | `Elevation (ft)` | Total elevation gain in feet (rounded to 2 decimal places) |
+| `F` | `Avg Speed (mph)` | Average speed in mph (rounded to 2 decimal places) |
+| `G` | `Max Speed (mph)` | Max speed in mph (rounded to 2 decimal places) |
+| `H` | `Kilojoules` | Work output in kilojoules (empty cell if unavailable) |
+| `I` | `Avg Heart Rate` | Average heart rate in bpm (empty cell if unavailable) |
+| `J` | `Max Heart Rate` | Max heart rate in bpm (empty cell if unavailable) |
+| `K` | `Gear ID` | Strava gear identifier (e.g., `b7595586`, empty cell if unavailable) |
+| `L` | `Athlete Count` | Number of athletes on the activity (empty cell if unavailable) |
+| `M` | `Activity ID` | Stable Strava activity ID used for deduplication |
+| `N` | `Sport Type` | Strava `sport_type` (with fallback to `type`, e.g., `Ride`, `VirtualRide`, `GravelRide`, `EBikeRide`, `Run`) |
 
-> **Optional manual columns for `friends_data`:** If you track riding partners, append `Friends` (column `M`), `Lifetime Distance` (column `N`), and `Lifetime Elevation` (column `O`) to `raw_data`. In column `M` (`Friends`), enter comma-separated `First Name Last Name` values.
+## `segment_effort_data` Column Schema
+
+`Strava > Setup > Create segment efforts sheet` (and automatic sheet initialization) creates `segment_effort_data` with 4 columns:
+
+| Column | Header | Description / Units |
+| --- | --- | --- |
+| `A` | `Segment ID` | Strava segment identifier |
+| `B` | `Date` | Local effort start timestamp (`start_date_local`) |
+| `C` | `Elapsed Time (s)` | Effort elapsed time in seconds |
+| `D` | `Effort ID` | Stable Strava segment effort ID used for deduplication |
 
 ---
 

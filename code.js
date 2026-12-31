@@ -23,13 +23,30 @@ const SYNC_STATUS_KEYS = {
   SCHEDULE: 'SYNC_SCHEDULE',
 };
 
+const SHEET_SCHEMAS = {
+  raw_data: {
+    headers: [
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count', 'Activity ID', 'Sport Type',
+    ],
+    idColumnIndex: 12, // Column M (Activity ID)
+    fallbackKeyColumns: [0, 1], // Date (A) + Name (B) for legacy rows with blank Activity ID
+  },
+  segment_effort_data: {
+    headers: ['Segment ID', 'Date', 'Elapsed Time (s)', 'Effort ID'],
+    idColumnIndex: 3, // Column D (Effort ID)
+    fallbackKeyColumns: [0, 1, 2], // Segment ID + Date + Elapsed Time (s) for legacy rows with blank Effort ID
+  },
+};
+
 // Config to dictate behavior for rides and segment efforts.
 const CONFIG = {
   rides: {
     sheetName: 'raw_data',
     fetcher: () => stravaApi.fetchAthleteActivities(),
-    formatter: (activities) => activities
-      .filter(act => act.type === "Ride")
+    formatter: (activities) => (Array.isArray(activities) ? activities : [])
+      .filter(Boolean)
       .map(formatRideData),
   },
   allRides: {
@@ -40,7 +57,7 @@ const CONFIG = {
         ? response
         : (response && Array.isArray(response.items) ? response.items : []);
       return activities
-        .filter(act => act.type === "Ride")
+        .filter(Boolean)
         .map(formatRideData);
     },
   },
@@ -68,6 +85,7 @@ function onOpen() {
         .addItem('Configure Strava API', 'configureStravaApi')
         .addItem('Authorize Strava', 'authorizeStrava')
         .addItem('Create rides sheet', 'setupRidesSheet')
+        .addItem('Create segment efforts sheet', 'setupSegmentEffortsSheet')
         .addItem('Create roll-up sheets', 'setupRollupSheets')
         .addItem('Get all rides', 'runAllRideProcessing')
         .addSeparator()
@@ -175,27 +193,77 @@ function resetStravaAuth() {
   );
 }
 
-// Create raw_data sheet if it doesn't exist.
-function setupRidesSheet() {
+// Ensures a known target sheet exists with frozen canonical headers and upgrades missing trailing headers in place.
+function ensureSheetReady(sheetName) {
+  const schema = SHEET_SCHEMAS[sheetName];
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-  const sheetName = 'raw_data';
+  let sheet = spreadsheet.getSheetByName(sheetName);
 
-  if (spreadsheet.getSheetByName(sheetName)) {
-    ui.alert(`The sheet "${sheetName}" already exists. Next step: run "Strava > Setup > Get all rides" or "Strava > Update > Get new rides".`);
+  if (!schema) {
+    return { sheet, created: false, upgradedHeaders: [] };
+  }
+
+  const expectedHeaders = schema.headers;
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(sheetName);
+    sheet.getRange(1, 1, 1, expectedHeaders.length).setValues([expectedHeaders]);
+    sheet.setFrozenRows(1);
+    return { sheet, created: true, upgradedHeaders: [] };
+  }
+
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, expectedHeaders.length).setValues([expectedHeaders]);
+    sheet.setFrozenRows(1);
+    return { sheet, created: false, upgradedHeaders: [...expectedHeaders] };
+  }
+
+  const existingHeaderRow = sheet.getRange(1, 1, 1, expectedHeaders.length).getValues()[0] || [];
+  const upgradedHeaders = [];
+  for (let i = 0; i < expectedHeaders.length; i++) {
+    const existingValue = existingHeaderRow[i];
+    if (existingValue === null || existingValue === undefined || String(existingValue).trim() === '') {
+      sheet.getRange(1, i + 1, 1, 1).setValues([[expectedHeaders[i]]]);
+      upgradedHeaders.push(expectedHeaders[i]);
+    }
+  }
+
+  return { sheet, created: false, upgradedHeaders };
+}
+
+// Create raw_data sheet if it doesn't exist, or upgrade missing trailing headers in place.
+function setupRidesSheet() {
+  const sheetName = 'raw_data';
+  const { created, upgradedHeaders } = ensureSheetReady(sheetName);
+
+  if (created) {
+    ui.alert(`Successfully created the "${sheetName}" sheet with headers.\n\nNext step: run "Strava > Setup > Get all rides" to import your activity history.`);
     return;
   }
 
-  const headers = [[
-    'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
-    'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
-    'Gear ID', 'Athlete Count'
-  ]];
-  
-  const sheet = spreadsheet.insertSheet(sheetName);
-  sheet.getRange(1, 1, headers.length, headers[0].length).setValues(headers);
-  sheet.setFrozenRows(1); // Freeze the header row for better usability
+  if (upgradedHeaders.length > 0) {
+    ui.alert(`The sheet "${sheetName}" already exists and was upgraded with missing headers: ${upgradedHeaders.join(', ')}.\n\nNext step: run "Strava > Setup > Get all rides" or "Strava > Update > Get new rides".`);
+    return;
+  }
 
-  ui.alert(`Successfully created the "${sheetName}" sheet with headers.\n\nNext step: run "Strava > Setup > Get all rides" to import your ride history.`);
+  ui.alert(`The sheet "${sheetName}" already exists. Next step: run "Strava > Setup > Get all rides" or "Strava > Update > Get new rides".`);
+}
+
+// Create segment_effort_data sheet if it doesn't exist, or upgrade missing trailing headers in place.
+function setupSegmentEffortsSheet() {
+  const sheetName = 'segment_effort_data';
+  const { created, upgradedHeaders } = ensureSheetReady(sheetName);
+
+  if (created) {
+    ui.alert(`Successfully created the "${sheetName}" sheet with headers.\n\nNext step: run "Strava > Update > Get segment efforts" to import efforts for a Strava segment.`);
+    return;
+  }
+
+  if (upgradedHeaders.length > 0) {
+    ui.alert(`The sheet "${sheetName}" already exists and was upgraded with missing headers: ${upgradedHeaders.join(', ')}.\n\nNext step: run "Strava > Update > Get segment efforts".`);
+    return;
+  }
+
+  ui.alert(`The sheet "${sheetName}" already exists. Next step: run "Strava > Update > Get segment efforts".`);
 }
 
 // Creates optional roll-up sheets with starter formulas referencing raw_data.
@@ -500,31 +568,36 @@ function processData(config, options = {}) {
       return { status: 'unauthorized', rideCount: 0 };
     }
 
-    const targetSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(config.sheetName);
-    if (!targetSheet) {
-      const msg = `Target sheet "${config.sheetName}" does not exist.`;
-      Logger.log(msg);
-      if (shouldRecordStatus) {
-        recordSyncStatus('missing_sheet', 0, msg, interactive);
-      }
-      if (interactive) {
-        if (config.sheetName === 'raw_data') {
-          ui.alert(
-            'The "raw_data" sheet does not exist yet.\n\n' +
-            'Next step: run "Strava > Setup > Create rides sheet" before importing rides.'
-          );
-        } else {
+    if (!SHEET_SCHEMAS[config.sheetName]) {
+      const targetSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(config.sheetName);
+      if (!targetSheet) {
+        const msg = `Target sheet "${config.sheetName}" does not exist.`;
+        Logger.log(msg);
+        if (shouldRecordStatus) {
+          recordSyncStatus('missing_sheet', 0, msg, interactive);
+        }
+        if (interactive) {
           ui.alert(
             `The "${config.sheetName}" sheet does not exist yet.\n\n` +
             `Next step: create a sheet named "${config.sheetName}" and then re-run this menu item.`
           );
         }
+        return { status: 'missing_sheet', rideCount: 0 };
       }
-      return { status: 'missing_sheet', rideCount: 0 };
     }
 
     const rawData = config.fetcher();
-    if (!rawData || (Array.isArray(rawData) && rawData.length === 0)) {
+    if (!rawData) {
+      Logger.log('No new data to process.');
+      if (shouldRecordStatus) {
+        recordSyncStatus('success', 0, 'No new rides to import.', interactive);
+      }
+      return { status: 'success', rideCount: 0 };
+    }
+
+    ensureSheetReady(config.sheetName);
+
+    if (Array.isArray(rawData) && rawData.length === 0) {
       Logger.log('No new data to process.');
       if (shouldRecordStatus) {
         recordSyncStatus('success', 0, 'No new rides to import.', interactive);
@@ -539,9 +612,9 @@ function processData(config, options = {}) {
     );
 
     const formattedData = config.formatter(rawData);
-    if (formattedData.length > 0) {
-      writeDataToSheet(config.sheetName, formattedData, interactive);
-    }
+    const writtenCount = formattedData.length > 0
+      ? writeDataToSheet(config.sheetName, formattedData, interactive)
+      : 0;
 
     if (isPaginated) {
       if (rawData.completed) {
@@ -550,34 +623,34 @@ function processData(config, options = {}) {
         setPaginationCursor(rawData.endpoint, rawData.nextPage);
         const itemLabel = config.sheetName === 'raw_data' ? 'ride' : 'row';
         const partialMsg =
-          `Imported ${formattedData.length} ${itemLabel}${formattedData.length === 1 ? '' : 's'} ` +
+          `Imported ${writtenCount} ${itemLabel}${writtenCount === 1 ? '' : 's'} ` +
           `before pausing (${rawData.stopReason}). Re-run to resume from page ${rawData.nextPage}.`;
         Logger.log(partialMsg);
         if (shouldRecordStatus) {
-          recordSyncStatus('partial', formattedData.length, partialMsg, interactive);
+          recordSyncStatus('partial', writtenCount, partialMsg, interactive);
         }
         if (interactive) {
           ui.alert(partialMsg);
         }
         return {
           status: 'partial',
-          rideCount: formattedData.length,
+          rideCount: writtenCount,
           nextPage: rawData.nextPage,
           stopReason: rawData.stopReason,
         };
       }
     }
 
-    if (formattedData.length > 0) {
-      const msg = `Imported ${formattedData.length} new ride${formattedData.length === 1 ? '' : 's'}.`;
+    if (writtenCount > 0) {
+      const msg = `Imported ${writtenCount} new ride${writtenCount === 1 ? '' : 's'}.`;
       Logger.log(msg);
       if (shouldRecordStatus) {
-        recordSyncStatus('success', formattedData.length, msg, interactive);
+        recordSyncStatus('success', writtenCount, msg, interactive);
       }
-      return { status: 'success', rideCount: formattedData.length };
+      return { status: 'success', rideCount: writtenCount };
     }
 
-    Logger.log('No data left after formatting.');
+    Logger.log('No new unique data left to write.');
     if (shouldRecordStatus) {
       recordSyncStatus('success', 0, 'No new rides to import.', interactive);
     }
@@ -613,36 +686,92 @@ function processData(config, options = {}) {
   }
 }
 
-// Converts rides data default metrics into desired format.
+// Normalizes optional Strava fields so null/undefined become empty strings while preserving 0 and other values.
+function normalizeOptionalField(value) {
+  return value === null || value === undefined ? '' : value;
+}
+
+// Rounds converted numeric metrics to 2 decimal places, returning "" for missing or non-finite inputs.
+function roundToTwoDecimals(value) {
+  if (value === null || value === undefined || value === '') {
+    return '';
+  }
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) {
+    return '';
+  }
+  const rounded = Math.round((numeric + Number.EPSILON) * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+// Converts an activity into the 14-column raw_data row schema (A-L preserved, M=Activity ID, N=Sport Type).
 function formatRideData(activity) {
+  const sportType = activity.sport_type || activity.type;
   return [
-    activity.start_date_local,
-    activity.name,
-    activity.moving_time / 60, // to minutes
-    activity.distance * METERS_TO_MILES,
-    activity.total_elevation_gain * METERS_TO_FEET,
-    activity.average_speed * M_PER_S_TO_MPH,
-    activity.max_speed * M_PER_S_TO_MPH,
-    activity.kilojoules,
-    activity.average_heartrate,
-    activity.max_heartrate,
-    activity.gear_id,
-    activity.athlete_count,
+    normalizeOptionalField(activity.start_date_local),
+    normalizeOptionalField(activity.name),
+    activity.moving_time !== null && activity.moving_time !== undefined
+      ? roundToTwoDecimals(activity.moving_time / 60)
+      : '',
+    activity.distance !== null && activity.distance !== undefined
+      ? roundToTwoDecimals(activity.distance * METERS_TO_MILES)
+      : '',
+    activity.total_elevation_gain !== null && activity.total_elevation_gain !== undefined
+      ? roundToTwoDecimals(activity.total_elevation_gain * METERS_TO_FEET)
+      : '',
+    activity.average_speed !== null && activity.average_speed !== undefined
+      ? roundToTwoDecimals(activity.average_speed * M_PER_S_TO_MPH)
+      : '',
+    activity.max_speed !== null && activity.max_speed !== undefined
+      ? roundToTwoDecimals(activity.max_speed * M_PER_S_TO_MPH)
+      : '',
+    normalizeOptionalField(activity.kilojoules),
+    normalizeOptionalField(activity.average_heartrate),
+    normalizeOptionalField(activity.max_heartrate),
+    normalizeOptionalField(activity.gear_id),
+    normalizeOptionalField(activity.athlete_count),
+    normalizeOptionalField(activity.id),
+    normalizeOptionalField(sportType),
   ];
 }
 
-// Formats segment efforts data.
+// Formats segment efforts data into the 4-column segment_effort_data schema.
 function formatSegmentEffortData(efforts, segmentId) {
   return efforts.map(effort => [
-    segmentId,
-    effort.start_date_local,
-    effort.elapsed_time,
+    normalizeOptionalField(segmentId),
+    normalizeOptionalField(effort.start_date_local),
+    normalizeOptionalField(effort.elapsed_time),
+    normalizeOptionalField(effort.id),
   ]);
 }
 
-// Writes data to sheet.
+// Normalizes cell values for deduplication keys (handles Date objects, numbers, and ISO strings consistently).
+function normalizeDedupeValue(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (
+    (value instanceof Date || Object.prototype.toString.call(value) === '[object Date]') &&
+    typeof value.getTime === 'function' &&
+    !isNaN(value.getTime())
+  ) {
+    return value.toISOString().replace(/\.000Z$/, 'Z');
+  }
+  return String(value).trim().replace(/\.000Z$/, 'Z');
+}
+
+// Builds a composite fallback key from the specified column indices for legacy rows without an ID.
+function buildFallbackKey(row, columnIndices) {
+  if (!Array.isArray(columnIndices) || columnIndices.length === 0) {
+    return '';
+  }
+  const parts = columnIndices.map((idx) => normalizeDedupeValue(row[idx]));
+  return parts.some((part) => part !== '') ? parts.join('||') : '';
+}
+
+// Writes deduplicated data to sheet, auto-initializing missing known sheets and upgrading headers in place.
 function writeDataToSheet(sheetName, data, interactive = true) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
+  const { sheet } = ensureSheetReady(sheetName);
   if (!sheet) {
     const nextStep = sheetName === 'raw_data'
       ? 'run "Strava > Setup > Create rides sheet"'
@@ -652,9 +781,65 @@ function writeDataToSheet(sheetName, data, interactive = true) {
     if (interactive) {
       ui.alert(message);
     }
-    return;
+    return 0;
   }
-  sheet.getRange(sheet.getLastRow() + 1, 1, data.length, data[0].length).setValues(data);
+
+  if (!Array.isArray(data) || data.length === 0) {
+    return 0;
+  }
+
+  const schema = SHEET_SCHEMAS[sheetName];
+  let rowsToAppend = data;
+
+  if (schema) {
+    const existingIds = new Set();
+    const existingFallbackKeys = new Set();
+    const lastRow = sheet.getLastRow();
+
+    if (lastRow > 1) {
+      const existingRows = sheet.getRange(2, 1, lastRow - 1, schema.headers.length).getValues();
+      for (let i = 0; i < existingRows.length; i++) {
+        const existingRow = existingRows[i];
+        const existingId = normalizeDedupeValue(existingRow[schema.idColumnIndex]);
+        if (existingId) {
+          existingIds.add(existingId);
+        } else {
+          const fallbackKey = buildFallbackKey(existingRow, schema.fallbackKeyColumns);
+          if (fallbackKey) {
+            existingFallbackKeys.add(fallbackKey);
+          }
+        }
+      }
+    }
+
+    rowsToAppend = [];
+    for (let i = 0; i < data.length; i++) {
+      const row = data[i];
+      const rowId = normalizeDedupeValue(row[schema.idColumnIndex]);
+      const fallbackKey = buildFallbackKey(row, schema.fallbackKeyColumns);
+
+      if (rowId && existingIds.has(rowId)) {
+        continue;
+      }
+      if (fallbackKey && existingFallbackKeys.has(fallbackKey)) {
+        continue;
+      }
+
+      rowsToAppend.push(row);
+      if (rowId) {
+        existingIds.add(rowId);
+      } else if (fallbackKey) {
+        existingFallbackKeys.add(fallbackKey);
+      }
+    }
+  }
+
+  if (rowsToAppend.length === 0) {
+    return 0;
+  }
+
+  sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
+  return rowsToAppend.length;
 }
 
 // Fetches the epoch time from your last ride.

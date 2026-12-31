@@ -34,11 +34,36 @@ function createMockSheet(name, initialRows = [['Date', 'Name', 'Time (min)', 'Di
     name,
     rows,
     getLastRow: vi.fn(() => rows.length),
+    getLastColumn: vi.fn(() => rows.reduce((max, r) => Math.max(max, r.length), 0)),
     getRange: vi.fn((row, col, numRows = 1, numCols = 1) => ({
-      getValue: vi.fn(() => (rows[row - 1] ? rows[row - 1][col - 1] : '')),
+      getValue: vi.fn(() => (rows[row - 1] && rows[row - 1][col - 1] !== undefined ? rows[row - 1][col - 1] : '')),
+      getValues: vi.fn(() => {
+        const result = [];
+        for (let i = 0; i < numRows; i++) {
+          const sourceRow = rows[row - 1 + i] || [];
+          const outRow = [];
+          for (let j = 0; j < numCols; j++) {
+            const val = sourceRow[col - 1 + j];
+            outRow.push(val === undefined ? '' : val);
+          }
+          result.push(outRow);
+        }
+        return result;
+      }),
       setValues: vi.fn((values) => {
         for (let i = 0; i < values.length; i++) {
-          rows[row - 1 + i] = [...values[i]];
+          const rowIdx = row - 1 + i;
+          if (!rows[rowIdx]) {
+            rows[rowIdx] = [];
+          }
+          for (let j = 0; j < values[i].length; j++) {
+            rows[rowIdx][col - 1 + j] = values[i][j];
+          }
+          for (let k = 0; k < rows[rowIdx].length; k++) {
+            if (rows[rowIdx][k] === undefined) {
+              rows[rowIdx][k] = '';
+            }
+          }
         }
       }),
     })),
@@ -107,12 +132,25 @@ function createAppsScriptEnv(options = {}) {
     getResponseText: () => '99999',
   };
 
+  const menuItems = [];
+  const createMenuBuilder = (title) => ({
+    title,
+    addItem: vi.fn(function (caption, fnName) {
+      menuItems.push({ menu: title, caption, fnName });
+      return this;
+    }),
+    addSubMenu: vi.fn(function () { return this; }),
+    addSeparator: vi.fn(function () { return this; }),
+    addToUi: vi.fn(function () { return this; }),
+  });
+
   const mockUi = {
     Button: { OK: 'OK', CANCEL: 'CANCEL' },
     ButtonSet: { OK_CANCEL: 'OK_CANCEL' },
     alert: vi.fn((msg) => uiAlerts.push(msg)),
     prompt: vi.fn(() => uiPromptResult),
     showModalDialog: vi.fn(),
+    createMenu: vi.fn((title) => createMenuBuilder(title)),
   };
 
   const logs = [];
@@ -235,8 +273,10 @@ function createAppsScriptEnv(options = {}) {
     scriptProps,
     rawDataSheet,
     segmentSheet,
+    sheets,
     uiAlerts,
     mockUi,
+    menuItems,
     setTime(ms) {
       currentTime = ms;
     },
@@ -556,7 +596,7 @@ describe('processData error handling, segment efforts, and headless UI guards', 
     expect(Object.keys(env.userProps.store).filter((k) => k.startsWith('STRAVA_NEXT_PAGE_'))).toEqual([]);
   });
 
-  it('formats and writes segment efforts to segment_effort_data with existing 3-column layout', () => {
+  it('formats and writes segment efforts to segment_effort_data with 4-column layout including Effort ID', () => {
     const env = createAppsScriptEnv({
       uiPromptResult: {
         getSelectedButton: () => 'OK',
@@ -569,8 +609,9 @@ describe('processData error handling, segment efforts, and headless UI guards', 
     expect(result.status).toBe('success');
     expect(result.rideCount).toBe(2);
     expect(env.segmentSheet.rows).toHaveLength(3);
-    expect(env.segmentSheet.rows[1]).toEqual(['4242', '2025-01-02T09:00:00Z', 121]);
-    expect(env.segmentSheet.rows[2]).toEqual(['4242', '2025-01-02T09:00:00Z', 122]);
+    expect(env.segmentSheet.rows[0]).toEqual(['Segment ID', 'Date', 'Elapsed Time', 'Effort ID']);
+    expect(env.segmentSheet.rows[1]).toEqual(['4242', '2025-01-02T09:00:00Z', 121, 1]);
+    expect(env.segmentSheet.rows[2]).toEqual(['4242', '2025-01-02T09:00:00Z', 122, 2]);
     expect(env.userProps.store['STRAVA_NEXT_PAGE_/segments/4242/all_efforts']).toBeUndefined();
   });
 
@@ -591,17 +632,248 @@ describe('processData error handling, segment efforts, and headless UI guards', 
     expect(env.logs.some((line) => line.includes('Skipped UI alert'))).toBe(true);
   });
 
-  it('preserves raw_data 12-column formatting for single-page Get new rides', () => {
+  it('writes 14-column raw_data rows for multi-sport activities on single-page Get new rides', () => {
     const env = createAppsScriptEnv({
       fetchImpl: () => createHttpResponse(200, [makeRide(10, 'Ride'), makeRide(11, 'Run')]),
     });
 
     const result = env.context.runRideProcessing();
     expect(result.status).toBe('success');
-    expect(result.rideCount).toBe(1);
-    expect(env.rawDataSheet.rows).toHaveLength(2);
-    expect(env.rawDataSheet.rows[1]).toHaveLength(12);
+    expect(result.rideCount).toBe(2);
+    expect(env.rawDataSheet.rows).toHaveLength(3);
+    expect(env.rawDataSheet.rows[1]).toHaveLength(14);
     expect(env.rawDataSheet.rows[1][1]).toBe('Activity 10');
     expect(env.rawDataSheet.rows[1][2]).toBe(60); // 3600s -> 60 min
+    expect(env.rawDataSheet.rows[1][12]).toBe(10); // Activity ID
+    expect(env.rawDataSheet.rows[1][13]).toBe('Ride'); // Sport Type
+    expect(env.rawDataSheet.rows[2][12]).toBe(11);
+    expect(env.rawDataSheet.rows[2][13]).toBe('Run');
+  });
+});
+
+describe('sheet auto-initialization, schema upgrades, multi-sport, normalization, and deduplication', () => {
+  it('auto-initializes raw_data with frozen 14-column headers on a blank spreadsheet without throwing', () => {
+    const env = createAppsScriptEnv({
+      rawDataSheet: null,
+      fetchImpl: () => createHttpResponse(200, [makeRide(101, 'Ride')]),
+    });
+
+    const result = env.context.runAllRideProcessing();
+    expect(result.status).toBe('success');
+    expect(result.rideCount).toBe(1);
+    expect(env.sheets.raw_data).toBeDefined();
+    expect(env.sheets.raw_data.setFrozenRows).toHaveBeenCalledWith(1);
+    expect(env.sheets.raw_data.rows[0]).toEqual([
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count', 'Activity ID', 'Sport Type',
+    ]);
+    expect(env.sheets.raw_data.rows).toHaveLength(2);
+    expect(env.sheets.raw_data.rows[1][12]).toBe(101);
+    expect(env.sheets.raw_data.rows[1][13]).toBe('Ride');
+  });
+
+  it('auto-initializes segment_effort_data with frozen 4-column headers on a blank spreadsheet without throwing', () => {
+    const env = createAppsScriptEnv({
+      segmentSheet: null,
+      uiPromptResult: {
+        getSelectedButton: () => 'OK',
+        getResponseText: () => '7777',
+      },
+      fetchImpl: () => createHttpResponse(200, [makeEffort(501), makeEffort(502)]),
+    });
+
+    const result = env.context.runSegmentEffortProcessing();
+    expect(result.status).toBe('success');
+    expect(result.rideCount).toBe(2);
+    expect(env.sheets.segment_effort_data).toBeDefined();
+    expect(env.sheets.segment_effort_data.setFrozenRows).toHaveBeenCalledWith(1);
+    expect(env.sheets.segment_effort_data.rows[0]).toEqual([
+      'Segment ID', 'Date', 'Elapsed Time (s)', 'Effort ID',
+    ]);
+    expect(env.sheets.segment_effort_data.rows).toHaveLength(3);
+    expect(env.sheets.segment_effort_data.rows[1]).toEqual(['7777', '2025-01-02T09:00:00Z', 621, 501]);
+    expect(env.sheets.segment_effort_data.rows[2]).toEqual(['7777', '2025-01-02T09:00:00Z', 622, 502]);
+  });
+
+  it('deduplicates rows when runAllRideProcessing is executed twice in a row', () => {
+    const activities = [makeRide(1, 'Ride'), makeRide(2, 'Ride'), makeRide(3, 'Run')];
+    const env = createAppsScriptEnv({
+      rawDataSheet: null,
+      fetchImpl: () => createHttpResponse(200, activities),
+    });
+
+    const firstRun = env.context.runAllRideProcessing();
+    expect(firstRun.status).toBe('success');
+    expect(firstRun.rideCount).toBe(3);
+    expect(env.sheets.raw_data.rows).toHaveLength(4); // 1 header + 3 rows
+
+    const secondRun = env.context.runAllRideProcessing();
+    expect(secondRun.status).toBe('success');
+    expect(secondRun.rideCount).toBe(0);
+    expect(env.sheets.raw_data.rows).toHaveLength(4); // zero duplicates
+  });
+
+  it('deduplicates rows when runSegmentEffortProcessing is executed twice for the same segment ID', () => {
+    const env = createAppsScriptEnv({
+      segmentSheet: null,
+      uiPromptResult: {
+        getSelectedButton: () => 'OK',
+        getResponseText: () => '8888',
+      },
+      fetchImpl: () => createHttpResponse(200, [makeEffort(9001), makeEffort(9002)]),
+    });
+
+    const firstRun = env.context.runSegmentEffortProcessing();
+    expect(firstRun.status).toBe('success');
+    expect(firstRun.rideCount).toBe(2);
+    expect(env.sheets.segment_effort_data.rows).toHaveLength(3);
+
+    const secondRun = env.context.runSegmentEffortProcessing();
+    expect(secondRun.status).toBe('success');
+    expect(secondRun.rideCount).toBe(0);
+    expect(env.sheets.segment_effort_data.rows).toHaveLength(3); // zero duplicate Effort IDs
+  });
+
+  it('exports VirtualRide, GravelRide, EBikeRide, and Run with sport_type fallback to type', () => {
+    const activities = [
+      { ...makeRide(201, 'Ride'), sport_type: 'VirtualRide' },
+      { ...makeRide(202, 'Ride'), sport_type: 'GravelRide' },
+      { ...makeRide(203, 'Ride'), sport_type: 'EBikeRide' },
+      { ...makeRide(204, 'Run'), sport_type: 'Run' },
+      { ...makeRide(205, 'Swim') }, // no sport_type -> falls back to type
+    ];
+
+    const env = createAppsScriptEnv({
+      rawDataSheet: null,
+      fetchImpl: () => createHttpResponse(200, activities),
+    });
+
+    const result = env.context.runAllRideProcessing();
+    expect(result.status).toBe('success');
+    expect(result.rideCount).toBe(5);
+
+    const exported = env.sheets.raw_data.rows.slice(1).map((r) => ({ id: r[12], sport: r[13] }));
+    expect(exported).toEqual([
+      { id: 201, sport: 'VirtualRide' },
+      { id: 202, sport: 'GravelRide' },
+      { id: 203, sport: 'EBikeRide' },
+      { id: 204, sport: 'Run' },
+      { id: 205, sport: 'Swim' },
+    ]);
+  });
+
+  it('normalizes missing optional fields to empty strings and rounds converted numeric metrics to 2 decimal places', () => {
+    const activity = {
+      id: 301,
+      type: 'Ride',
+      sport_type: 'GravelRide',
+      start_date_local: '2025-03-10T07:15:00Z',
+      name: 'Morning Gravel',
+      moving_time: 5000, // 83.3333... min -> 83.33
+      distance: 12345, // 7.67082... mi -> 7.67
+      total_elevation_gain: 123.45, // 405.019698 ft -> 405.02
+      average_speed: 6.789, // 15.18658... mph -> 15.19
+      max_speed: 12.345, // 27.61502... mph -> 27.62
+      kilojoules: undefined,
+      average_heartrate: null,
+      max_heartrate: undefined,
+      gear_id: null,
+      athlete_count: undefined,
+    };
+
+    const env = createAppsScriptEnv({
+      rawDataSheet: null,
+      fetchImpl: () => createHttpResponse(200, [activity]),
+    });
+
+    env.context.runAllRideProcessing();
+    const row = env.sheets.raw_data.rows[1];
+    expect(row).toEqual([
+      '2025-03-10T07:15:00Z',
+      'Morning Gravel',
+      83.33,
+      7.67,
+      405.02,
+      15.19,
+      27.62,
+      '',
+      '',
+      '',
+      '',
+      '',
+      301,
+      'GravelRide',
+    ]);
+  });
+
+  it('upgrades a 12-column legacy raw_data sheet in place without shifting A-L and deduplicates historical rows via Date+Name fallback', () => {
+    const legacyHeaders = [
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count',
+    ];
+    const legacyRow = [
+      new Date('2025-01-01T08:00:00Z'), // Date object as Google Sheets often returns
+      'Activity 10',
+      60,
+      10,
+      1000,
+      11.18,
+      22.37,
+      500,
+      145,
+      175,
+      'b123',
+      1,
+    ];
+    const legacySheet = createMockSheet('raw_data', [legacyHeaders, legacyRow]);
+
+    const env = createAppsScriptEnv({
+      rawDataSheet: legacySheet,
+      fetchImpl: () => createHttpResponse(200, [
+        makeRide(10, 'Ride'), // matches legacy row via Date + Name fallback
+        makeRide(11, 'VirtualRide'), // new activity
+      ]),
+    });
+
+    const result = env.context.runAllRideProcessing();
+    expect(result.status).toBe('success');
+    expect(result.rideCount).toBe(1);
+
+    // Header row upgraded in place: A-L preserved, M and N appended.
+    expect(legacySheet.rows[0].slice(0, 12)).toEqual(legacyHeaders);
+    expect(legacySheet.rows[0][12]).toBe('Activity ID');
+    expect(legacySheet.rows[0][13]).toBe('Sport Type');
+
+    // Legacy row in A-L is untouched and not duplicated; only Activity 11 is appended.
+    expect(legacySheet.rows).toHaveLength(3);
+    expect(legacySheet.rows[1][1]).toBe('Activity 10');
+    expect(legacySheet.rows[2][1]).toBe('Activity 11');
+    expect(legacySheet.rows[2][12]).toBe(11);
+    expect(legacySheet.rows[2][13]).toBe('VirtualRide');
+  });
+
+  it('exposes setupSegmentEffortsSheet in onOpen menu and creates segment_effort_data with frozen 4-column headers', () => {
+    const env = createAppsScriptEnv({ segmentSheet: null });
+
+    env.context.onOpen();
+    expect(env.menuItems).toContainEqual({
+      menu: 'Setup',
+      caption: 'Create rides sheet',
+      fnName: 'setupRidesSheet',
+    });
+    expect(env.menuItems).toContainEqual({
+      menu: 'Setup',
+      caption: 'Create segment efforts sheet',
+      fnName: 'setupSegmentEffortsSheet',
+    });
+
+    env.context.setupSegmentEffortsSheet();
+    expect(env.sheets.segment_effort_data).toBeDefined();
+    expect(env.sheets.segment_effort_data.setFrozenRows).toHaveBeenCalledWith(1);
+    expect(env.sheets.segment_effort_data.rows[0]).toEqual([
+      'Segment ID', 'Date', 'Elapsed Time (s)', 'Effort ID',
+    ]);
   });
 });
