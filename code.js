@@ -1283,25 +1283,51 @@ const stravaApi = {
 };
 
 const ui = {
-  // Prompt users for a segment ID when getting segment efforts.
+  // Returns the active Spreadsheet UI or null when running in a headless context (e.g. triggers).
+  _getUi() {
+    try {
+      return SpreadsheetApp.getUi() || null;
+    } catch (error) {
+      return null;
+    }
+  },
+
+  // Prompt users for a numeric segment ID when getting segment efforts.
   promptForSegmentId() {
-    const sheetUi = SpreadsheetApp.getUi();
+    const sheetUi = this._getUi();
+    if (!sheetUi) {
+      Logger.log('Skipped segment ID prompt (no active UI context).');
+      return null;
+    }
+
     const result = sheetUi.prompt(
       'Enter a Strava segment ID',
       'You can get a segment ID by looking at its Strava URL: https://strava.com/segments/{segmentId}',
       sheetUi.ButtonSet.OK_CANCEL
     );
     const button = result.getSelectedButton();
-    const segmentId = result.getResponseText().trim();
+    if (button !== sheetUi.Button.OK) {
+      return null;
+    }
 
-    return (button === sheetUi.Button.OK && segmentId) ? segmentId : null;
+    const responseText = result.getResponseText();
+    const segmentId = String(responseText === null || responseText === undefined ? '' : responseText).trim();
+    if (!/^\d+$/.test(segmentId)) {
+      this.alert(
+        'Invalid Strava segment ID. Please enter digits only (for example, 229781 from https://strava.com/segments/229781).'
+      );
+      return null;
+    }
+
+    return segmentId;
   },
 
   // Shows a pop-up alert box in the spreadsheet, guarded for headless trigger contexts.
   alert(message) {
-    try {
-      SpreadsheetApp.getUi().alert(message);
-    } catch (error) {
+    const sheetUi = this._getUi();
+    if (sheetUi) {
+      sheetUi.alert(message);
+    } else {
       Logger.log(`Skipped UI alert (no active UI context): ${message}`);
     }
   },
@@ -1314,11 +1340,18 @@ const ui = {
     );
   },
 
-  // Displays the Apps Script redirect URI and Strava authorization URL in a modal dialog.
+  // Displays the Apps Script redirect URI and Strava authorization URL in a modal dialog when UI is available.
   logAuthorizationUrl(url) {
-    const redirectUri = getStravaRedirectUri();
-    Logger.log(`App has no access. Redirect URI: ${redirectUri}`);
+    const redirectUri = typeof getStravaRedirectUri === 'function' ? getStravaRedirectUri() : '';
+    if (redirectUri) {
+      Logger.log(`App has no access. Redirect URI: ${redirectUri}`);
+    }
     Logger.log(`Please authorize here: ${url}`);
+
+    const sheetUi = this._getUi();
+    if (!sheetUi) {
+      return;
+    }
 
     const safeUrl = this._escapeHtml(url);
     const safeRedirectUri = this._escapeHtml(redirectUri);
@@ -1338,7 +1371,7 @@ const ui = {
       .setWidth(520)
       .setHeight(330);
 
-    SpreadsheetApp.getUi().showModalDialog(html, 'Authorize Strava');
+    sheetUi.showModalDialog(html, 'Authorize Strava');
   },
 
   _escapeHtml(value) {
