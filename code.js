@@ -3,6 +3,16 @@ const METERS_TO_MILES = 0.000621371;
 const METERS_TO_FEET = 3.28084;
 const M_PER_S_TO_MPH = 2.23694;
 const PT_OFFSET_SECONDS = 25200;
+const SCHEDULED_RIDE_SYNC_HANDLER = 'runScheduledRideProcessing';
+const SYNC_LOCK_TIMEOUT_MS = 0;
+const SYNC_STATUS_KEYS = {
+  LAST_RUN_AT: 'LAST_SYNC_RUN_AT',
+  LAST_STATUS: 'LAST_SYNC_STATUS',
+  LAST_RIDE_COUNT: 'LAST_SYNC_RIDE_COUNT',
+  LAST_MESSAGE: 'LAST_SYNC_MESSAGE',
+  LAST_MODE: 'LAST_SYNC_MODE',
+  SCHEDULE: 'SYNC_SCHEDULE',
+};
 
 // Config to dictate behavior for rides and segment efforts.
 const CONFIG = {
@@ -55,6 +65,16 @@ function onOpen() {
         .createMenu('Update')
         .addItem('Get new rides', 'runRideProcessing')
         .addItem('Get segment efforts', 'runSegmentEffortProcessing')
+    )
+    .addSeparator()
+    .addSubMenu(
+      sheetUi
+        .createMenu('Automation')
+        .addItem('Enable hourly sync', 'enableHourlySync')
+        .addItem('Enable daily sync', 'enableDailySync')
+        .addItem('Disable auto-sync', 'disableAutoSync')
+        .addSeparator()
+        .addItem('View sync status', 'viewSyncStatus')
     )
     .addToUi();
 }
@@ -244,60 +264,279 @@ function setupRollupSheets() {
   ui.alert(parts.join('\n\n'));
 }
 
+// Returns all project triggers targeting scheduled ride sync.
+function getScheduledRideTriggers() {
+  return ScriptApp.getProjectTriggers().filter(
+    (trigger) => trigger.getHandlerFunction() === SCHEDULED_RIDE_SYNC_HANDLER
+  );
+}
+
+// Deletes all existing project triggers for scheduled ride sync.
+function deleteScheduledRideTriggers() {
+  const triggers = getScheduledRideTriggers();
+  triggers.forEach((trigger) => ScriptApp.deleteTrigger(trigger));
+  return triggers.length;
+}
+
+// Enables an idempotent hourly time-driven trigger for new rides.
+function enableHourlySync() {
+  deleteScheduledRideTriggers();
+  ScriptApp.newTrigger(SCHEDULED_RIDE_SYNC_HANDLER)
+    .timeBased()
+    .everyHours(1)
+    .create();
+
+  PropertiesService.getScriptProperties().setProperty(SYNC_STATUS_KEYS.SCHEDULE, 'hourly');
+
+  const notes = [
+    'Hourly auto-sync is now enabled.',
+    'New Strava rides will be imported into "raw_data" every hour.',
+  ];
+  const setupNote = getAutomationSetupNote();
+  if (setupNote) {
+    notes.push(setupNote);
+  }
+  ui.alert(notes.join('\n\n'));
+}
+
+// Enables an idempotent daily time-driven trigger for new rides.
+function enableDailySync() {
+  deleteScheduledRideTriggers();
+  ScriptApp.newTrigger(SCHEDULED_RIDE_SYNC_HANDLER)
+    .timeBased()
+    .everyDays(1)
+    .create();
+
+  PropertiesService.getScriptProperties().setProperty(SYNC_STATUS_KEYS.SCHEDULE, 'daily');
+
+  const notes = [
+    'Daily auto-sync is now enabled.',
+    'New Strava rides will be imported into "raw_data" once per day.',
+  ];
+  const setupNote = getAutomationSetupNote();
+  if (setupNote) {
+    notes.push(setupNote);
+  }
+  ui.alert(notes.join('\n\n'));
+}
+
+// Disables automated ride syncing by removing all scheduled ride triggers.
+function disableAutoSync() {
+  const removedCount = deleteScheduledRideTriggers();
+  PropertiesService.getScriptProperties().setProperty(SYNC_STATUS_KEYS.SCHEDULE, 'disabled');
+
+  const message = removedCount > 0
+    ? 'Auto-sync has been disabled. Scheduled ride triggers were removed.'
+    : 'Auto-sync is already disabled. No scheduled ride triggers were active.';
+  ui.alert(message);
+}
+
+// Displays the current automation schedule and last recorded sync status.
+function viewSyncStatus() {
+  const triggers = getScheduledRideTriggers();
+  const props = PropertiesService.getScriptProperties();
+  const schedule = props.getProperty(SYNC_STATUS_KEYS.SCHEDULE);
+  const lastRunAt = props.getProperty(SYNC_STATUS_KEYS.LAST_RUN_AT);
+  const lastStatus = props.getProperty(SYNC_STATUS_KEYS.LAST_STATUS);
+  const lastRideCount = props.getProperty(SYNC_STATUS_KEYS.LAST_RIDE_COUNT);
+  const lastMessage = props.getProperty(SYNC_STATUS_KEYS.LAST_MESSAGE);
+  const lastMode = props.getProperty(SYNC_STATUS_KEYS.LAST_MODE);
+
+  let scheduleLabel = 'Disabled';
+  if (triggers.length > 0) {
+    if (schedule === 'hourly') {
+      scheduleLabel = 'Enabled (hourly)';
+    } else if (schedule === 'daily') {
+      scheduleLabel = 'Enabled (daily)';
+    } else {
+      scheduleLabel = `Enabled (${triggers.length} active trigger${triggers.length === 1 ? '' : 's'})`;
+    }
+  }
+
+  const lines = [`Auto-sync: ${scheduleLabel}`];
+
+  if (!lastRunAt) {
+    lines.push('Last sync: Never');
+  } else {
+    lines.push(`Last run: ${lastRunAt}`);
+    lines.push(`Status: ${lastStatus || 'unknown'}`);
+    if (lastMode) {
+      lines.push(`Mode: ${lastMode}`);
+    }
+    if (lastRideCount !== null && lastRideCount !== '') {
+      lines.push(`Rides imported: ${lastRideCount}`);
+    }
+    if (lastMessage) {
+      lines.push(`Details: ${lastMessage}`);
+    }
+  }
+
+  const setupNote = getAutomationSetupNote(lastStatus);
+  if (setupNote) {
+    lines.push('', setupNote);
+  }
+
+  ui.alert(lines.join('\n'));
+}
+
+// Returns an actionable setup/re-auth hint if credentials or OAuth access are missing.
+function getAutomationSetupNote(lastStatus) {
+  if (!hasStravaCredentials() || lastStatus === 'missing_credentials') {
+    return 'Action needed: run "Strava > Setup > Configure Strava API" to enter your Client ID and Client Secret.';
+  }
+  if (lastStatus === 'unauthorized' || !getStravaService().hasAccess()) {
+    return 'Action needed: Strava authorization is required. Run "Strava > Setup > Authorize Strava" (or "Reset Strava authorization" first) to reconnect.';
+  }
+  return '';
+}
+
+// Records the outcome of a sync run in script properties.
+function recordSyncStatus(status, rideCount, message, interactive) {
+  PropertiesService.getScriptProperties().setProperties({
+    [SYNC_STATUS_KEYS.LAST_RUN_AT]: new Date().toISOString(),
+    [SYNC_STATUS_KEYS.LAST_STATUS]: status,
+    [SYNC_STATUS_KEYS.LAST_RIDE_COUNT]: String(rideCount),
+    [SYNC_STATUS_KEYS.LAST_MESSAGE]: message || '',
+    [SYNC_STATUS_KEYS.LAST_MODE]: interactive ? 'manual' : 'scheduled',
+  });
+}
+
 // Entry for processing and writing rides data.
 function runRideProcessing() {
-  processData(CONFIG.rides);
+  return processData(CONFIG.rides);
 }
 
-// Eentry for processing and writing all rides data.
+// Entry for scheduled (headless) processing and writing of new rides data.
+function runScheduledRideProcessing() {
+  return processData(CONFIG.rides, { interactive: false });
+}
+
+// Entry for processing and writing all rides data.
 function runAllRideProcessing() {
-  processData(CONFIG.allRides);
+  return processData(CONFIG.allRides);
 }
 
-// Entry for processing and writing segment efforts data.
+// Entry for processing and writing segment efforts data (interactive only).
 function runSegmentEffortProcessing() {
-  processData(CONFIG.segmentEfforts);
+  return processData(CONFIG.segmentEfforts);
 }
 
-// Fetch, format, and write data to a sheet.
-function processData(config) {
-  if (!hasStravaCredentials()) {
-    ui.showMissingCredentialsDialog();
-    return;
-  }
+// Fetch, format, and write data to a sheet with concurrency locking and headless support.
+function processData(config, options = {}) {
+  const interactive = options.interactive !== false;
+  const shouldRecordStatus = config.sheetName === 'raw_data' || !interactive;
+  const lock = LockService.getScriptLock();
 
-  const service = getStravaService();
-  if (!service.hasAccess()) {
-    return ui.logAuthorizationUrl(service.getAuthorizationUrl());
-  }
-
-  const targetSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(config.sheetName);
-  if (!targetSheet) {
-    if (config.sheetName === 'raw_data') {
-      ui.alert(
-        'The "raw_data" sheet does not exist yet.\n\n' +
-        'Next step: run "Strava > Setup > Create rides sheet" before importing rides.'
-      );
-    } else {
-      ui.alert(
-        `The "${config.sheetName}" sheet does not exist yet.\n\n` +
-        `Next step: create a sheet named "${config.sheetName}" and then re-run this menu item.`
-      );
+  if (!lock.tryLock(SYNC_LOCK_TIMEOUT_MS)) {
+    const skipMessage = 'Skipped Strava sync because another sync is already in progress.';
+    Logger.log(skipMessage);
+    if (interactive) {
+      ui.alert(skipMessage);
     }
-    return;
+    return { status: 'skipped_locked', rideCount: 0 };
   }
 
-  const rawData = config.fetcher();
-  if (!rawData || (Array.isArray(rawData) && rawData.length === 0)) {
-    Logger.log("No new data to process.");
-    return;
-  }
+  try {
+    if (!hasStravaCredentials()) {
+      const msg = 'Strava API credentials are not configured. Run "Strava > Setup > Configure Strava API".';
+      Logger.log(msg);
+      if (shouldRecordStatus) {
+        recordSyncStatus('missing_credentials', 0, msg, interactive);
+      }
+      if (interactive) {
+        ui.showMissingCredentialsDialog();
+      }
+      return { status: 'missing_credentials', rideCount: 0 };
+    }
 
-  const formattedData = config.formatter(rawData);
-  if (formattedData.length > 0) {
-    writeDataToSheet(config.sheetName, formattedData);
-  } else {
-    Logger.log("No data left after formatting.");
+    const service = getStravaService();
+    if (!service.hasAccess()) {
+      const msg = 'Strava OAuth access is expired or not authorized. Run "Strava > Setup > Authorize Strava" to reconnect.';
+      Logger.log(msg);
+      if (shouldRecordStatus) {
+        recordSyncStatus('unauthorized', 0, msg, interactive);
+      }
+      if (interactive) {
+        return ui.logAuthorizationUrl(service.getAuthorizationUrl());
+      }
+      return { status: 'unauthorized', rideCount: 0 };
+    }
+
+    const targetSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(config.sheetName);
+    if (!targetSheet) {
+      const msg = `Target sheet "${config.sheetName}" does not exist.`;
+      Logger.log(msg);
+      if (shouldRecordStatus) {
+        recordSyncStatus('missing_sheet', 0, msg, interactive);
+      }
+      if (interactive) {
+        if (config.sheetName === 'raw_data') {
+          ui.alert(
+            'The "raw_data" sheet does not exist yet.\n\n' +
+            'Next step: run "Strava > Setup > Create rides sheet" before importing rides.'
+          );
+        } else {
+          ui.alert(
+            `The "${config.sheetName}" sheet does not exist yet.\n\n` +
+            `Next step: create a sheet named "${config.sheetName}" and then re-run this menu item.`
+          );
+        }
+      }
+      return { status: 'missing_sheet', rideCount: 0 };
+    }
+
+    const rawData = config.fetcher();
+    if (!rawData || (Array.isArray(rawData) && rawData.length === 0)) {
+      Logger.log('No new data to process.');
+      if (shouldRecordStatus) {
+        recordSyncStatus('success', 0, 'No new rides to import.', interactive);
+      }
+      return { status: 'success', rideCount: 0 };
+    }
+
+    const formattedData = config.formatter(rawData);
+    if (formattedData.length > 0) {
+      writeDataToSheet(config.sheetName, formattedData, interactive);
+      const msg = `Imported ${formattedData.length} new ride${formattedData.length === 1 ? '' : 's'}.`;
+      Logger.log(msg);
+      if (shouldRecordStatus) {
+        recordSyncStatus('success', formattedData.length, msg, interactive);
+      }
+      return { status: 'success', rideCount: formattedData.length };
+    }
+
+    Logger.log('No data left after formatting.');
+    if (shouldRecordStatus) {
+      recordSyncStatus('success', 0, 'No new rides to import.', interactive);
+    }
+    return { status: 'success', rideCount: 0 };
+  } catch (error) {
+    if (error && error.code === 'UNAUTHORIZED') {
+      const msg = 'Strava rejected the current authorization token (HTTP 401). Run "Strava > Setup > Reset Strava authorization" and "Strava > Setup > Authorize Strava".';
+      Logger.log(msg);
+      if (shouldRecordStatus) {
+        recordSyncStatus('unauthorized', 0, msg, interactive);
+      }
+      if (interactive) {
+        ui.alert(
+          'Strava rejected the current authorization token (HTTP 401).\n\n' +
+          'Next step: run "Strava > Setup > Reset Strava authorization" and then "Strava > Setup > Authorize Strava".'
+        );
+      }
+      return { status: 'unauthorized', rideCount: 0 };
+    }
+
+    const errorMessage = error && error.message ? error.message : String(error);
+    Logger.log(`Sync failed: ${errorMessage}`);
+    if (shouldRecordStatus) {
+      recordSyncStatus('error', 0, errorMessage, interactive);
+    }
+    if (interactive) {
+      ui.alert(`Strava sync failed: ${errorMessage}`);
+    }
+    return { status: 'error', rideCount: 0, error: errorMessage };
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -329,13 +568,17 @@ function formatSegmentEffortData(efforts, segmentId) {
 }
 
 // Writes data to sheet.
-function writeDataToSheet(sheetName, data) {
+function writeDataToSheet(sheetName, data, interactive = true) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
   if (!sheet) {
     const nextStep = sheetName === 'raw_data'
       ? 'run "Strava > Setup > Create rides sheet"'
       : `create a sheet named "${sheetName}"`;
-    ui.alert(`Cannot write data because the "${sheetName}" sheet is missing.\n\nNext step: ${nextStep} and try again.`);
+    const message = `Cannot write data because the "${sheetName}" sheet is missing.\n\nNext step: ${nextStep} and try again.`;
+    Logger.log(message);
+    if (interactive) {
+      ui.alert(message);
+    }
     return;
   }
   sheet.getRange(sheet.getLastRow() + 1, 1, data.length, data[0].length).setValues(data);
@@ -438,12 +681,13 @@ const stravaApi = {
 
     Logger.log(`API request failed for ${endpoint} with status ${responseCode}: ${response.getContentText()}`);
     if (responseCode === 401) {
-      ui.alert(
-        'Strava rejected the current authorization token (HTTP 401).\n\n' +
-        'Next step: run "Strava > Setup > Reset Strava authorization" and then "Strava > Setup > Authorize Strava".'
-      );
+      const authError = new Error(`Strava API returned HTTP 401 for ${endpoint}`);
+      authError.code = 'UNAUTHORIZED';
+      throw authError;
     }
-    return null;
+    const apiError = new Error(`Strava API request failed with HTTP ${responseCode} for ${endpoint}`);
+    apiError.code = 'API_ERROR';
+    throw apiError;
   }
 };
 

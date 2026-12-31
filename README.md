@@ -14,9 +14,9 @@ Own your Strava ride data using everyone's favorite database: Google Sheets.
 2. Open **Extensions > Apps Script**.
 3. In the Apps Script editor, open **Project Settings** (gear icon) and enable **Show "appsscript.json" manifest file in editor**.
 4. Copy these three files from this repository into your Apps Script project:
-   - `appsscript.json` — automatically registers the Google Apps Script OAuth2 library (`1B7FSrk5Zi6L1rSxxTDgDEUsPzlukDsi4KGuTMorsTQHhGBzBkMun4iDF`) and required OAuth scopes for Google Sheets, UI dialogs, and external API requests.
-   - `oauth.js` — handles Strava OAuth2 using `PropertiesService.getUserProperties()`.
-   - `code.js` — adds the `Strava` menu, setup wizard, ride/segment importers, and roll-up sheet generator.
+   - `appsscript.json` — automatically registers the Google Apps Script OAuth2 library (`1B7FSrk5Zi6L1rSxxTDgDEUsPzlukDsi4KGuTMorsTQHhGBzBkMun4iDF`) and required OAuth scopes for Google Sheets, UI dialogs, external API requests, and time-driven triggers.
+   - `oauth.js` — handles Strava OAuth2 using `PropertiesService.getUserProperties()`, `CacheService.getUserCache()`, and `LockService.getUserLock()`.
+   - `code.js` — adds the `Strava` menu, setup wizard, ride/segment importers, menu-managed scheduled sync, and roll-up sheet generator.
 5. Save the project and reload your Google Sheet. A **Strava** menu will appear in the toolbar.
 
 > **Tip (`clasp` users):** You can also push `appsscript.json`, `code.js`, and `oauth.js` directly into a bound Apps Script project using `@google/clasp`.
@@ -49,6 +49,18 @@ Own your Strava ride data using everyone's favorite database: Google Sheets.
 2. *(Optional)* Select **Strava > Setup > Create roll-up sheets** to create `monthly_data`, `yearly_data`, `gear_data`, and `friends_data` with starter formulas.
 3. Select **Strava > Setup > Get all rides** to import your full Strava ride history into `raw_data`.
 4. Going forward, use **Strava > Update > Get new rides** to append only rides recorded after the latest entry in `raw_data`, or **Strava > Update > Get segment efforts** to import efforts for a specific segment ID.
+
+### 6. Enable automatic background syncing (optional)
+
+Keep `raw_data` and connected Looker Studio dashboards fresh without opening the sheet:
+
+1. Select **Strava > Automation > Enable hourly sync** or **Strava > Automation > Enable daily sync**.
+   - Re-running either option replaces any prior ride sync trigger so only one schedule is active at a time.
+   - Overlapping manual and scheduled runs are guarded by `LockService` to prevent duplicate rows.
+2. Select **Strava > Automation > View sync status** at any time to see the active schedule, last run timestamp, status, and imported ride count (or re-authorization instructions if your Strava token expired).
+3. Select **Strava > Automation > Disable auto-sync** to pause automatic imports and remove all scheduled ride triggers.
+
+> **Note:** Segment effort imports (**Strava > Update > Get segment efforts**) remain manual because they prompt for a segment ID.
 
 ### Resetting authorization
 

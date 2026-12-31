@@ -55,6 +55,8 @@ function getStravaService() {
     .setClientSecret(clientSecret)
     .setCallbackFunction('authCallback')
     .setPropertyStore(PropertiesService.getUserProperties())
+    .setCache(CacheService.getUserCache())
+    .setLock(LockService.getUserLock())
     .setScope('activity:read_all');
 }
 
