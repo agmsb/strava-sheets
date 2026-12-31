@@ -5,6 +5,15 @@ const M_PER_S_TO_MPH = 2.23694;
 const PT_OFFSET_SECONDS = 25200;
 const SCHEDULED_RIDE_SYNC_HANDLER = 'runScheduledRideProcessing';
 const SYNC_LOCK_TIMEOUT_MS = 0;
+const STRAVA_PER_PAGE = 200;
+const PAGINATION_TIME_BUDGET_MS = 270000; // 4.5 minutes (buffer before 6-minute Apps Script limit)
+const FETCH_MAX_RETRIES = 3;
+const FETCH_BASE_BACKOFF_MS = 1000;
+const FETCH_MAX_BACKOFF_MS = 10000;
+const RATE_LIMIT_THROTTLE_RATIO = 0.85;
+const RATE_LIMIT_THROTTLE_MS = 1000;
+const ERROR_BODY_MAX_LENGTH = 200;
+const PAGINATION_CURSOR_PREFIX = 'STRAVA_NEXT_PAGE_';
 const SYNC_STATUS_KEYS = {
   LAST_RUN_AT: 'LAST_SYNC_RUN_AT',
   LAST_STATUS: 'LAST_SYNC_STATUS',
@@ -26,9 +35,14 @@ const CONFIG = {
   allRides: {
     sheetName: 'raw_data',
     fetcher: () => stravaApi.fetchAllAthleteActivities(),
-    formatter: (activities) => activities
-      .filter(act => act.type === "Ride")
-      .map(formatRideData),
+    formatter: (response) => {
+      const activities = Array.isArray(response)
+        ? response
+        : (response && Array.isArray(response.items) ? response.items : []);
+      return activities
+        .filter(act => act.type === "Ride")
+        .map(formatRideData);
+    },
   },
   segmentEfforts: {
     sheetName: 'segment_effort_data',
@@ -390,6 +404,30 @@ function getAutomationSetupNote(lastStatus) {
   return '';
 }
 
+// Returns the UserProperties key used to store the pagination resume cursor for an endpoint.
+function getPaginationCursorKey(endpoint) {
+  return `${PAGINATION_CURSOR_PREFIX}${endpoint}`;
+}
+
+// Reads the saved resume page for an endpoint from user properties, defaulting to 1.
+function getPaginationCursor(endpoint) {
+  const raw = PropertiesService.getUserProperties().getProperty(getPaginationCursorKey(endpoint));
+  const parsed = parseInt(raw, 10);
+  return Number.isInteger(parsed) && parsed > 1 ? parsed : 1;
+}
+
+// Saves the next page cursor for an endpoint in user properties.
+function setPaginationCursor(endpoint, nextPage) {
+  if (Number.isInteger(nextPage) && nextPage > 1) {
+    PropertiesService.getUserProperties().setProperty(getPaginationCursorKey(endpoint), String(nextPage));
+  }
+}
+
+// Clears the saved resume cursor for an endpoint from user properties.
+function clearPaginationCursor(endpoint) {
+  PropertiesService.getUserProperties().deleteProperty(getPaginationCursorKey(endpoint));
+}
+
 // Records the outcome of a sync run in script properties.
 function recordSyncStatus(status, rideCount, message, interactive) {
   PropertiesService.getScriptProperties().setProperties({
@@ -494,9 +532,43 @@ function processData(config, options = {}) {
       return { status: 'success', rideCount: 0 };
     }
 
+    const isPaginated = Boolean(
+      !Array.isArray(rawData) &&
+      typeof rawData.completed === 'boolean' &&
+      rawData.endpoint
+    );
+
     const formattedData = config.formatter(rawData);
     if (formattedData.length > 0) {
       writeDataToSheet(config.sheetName, formattedData, interactive);
+    }
+
+    if (isPaginated) {
+      if (rawData.completed) {
+        clearPaginationCursor(rawData.endpoint);
+      } else if (rawData.nextPage) {
+        setPaginationCursor(rawData.endpoint, rawData.nextPage);
+        const itemLabel = config.sheetName === 'raw_data' ? 'ride' : 'row';
+        const partialMsg =
+          `Imported ${formattedData.length} ${itemLabel}${formattedData.length === 1 ? '' : 's'} ` +
+          `before pausing (${rawData.stopReason}). Re-run to resume from page ${rawData.nextPage}.`;
+        Logger.log(partialMsg);
+        if (shouldRecordStatus) {
+          recordSyncStatus('partial', formattedData.length, partialMsg, interactive);
+        }
+        if (interactive) {
+          ui.alert(partialMsg);
+        }
+        return {
+          status: 'partial',
+          rideCount: formattedData.length,
+          nextPage: rawData.nextPage,
+          stopReason: rawData.stopReason,
+        };
+      }
+    }
+
+    if (formattedData.length > 0) {
       const msg = `Imported ${formattedData.length} new ride${formattedData.length === 1 ? '' : 's'}.`;
       Logger.log(msg);
       if (shouldRecordStatus) {
@@ -513,7 +585,7 @@ function processData(config, options = {}) {
   } catch (error) {
     if (error && error.code === 'UNAUTHORIZED') {
       const msg = 'Strava rejected the current authorization token (HTTP 401). Run "Strava > Setup > Reset Strava authorization" and "Strava > Setup > Authorize Strava".';
-      Logger.log(msg);
+      Logger.log(`${msg}${error.body ? ` Details: ${error.body}` : ''}`);
       if (shouldRecordStatus) {
         recordSyncStatus('unauthorized', 0, msg, interactive);
       }
@@ -527,14 +599,15 @@ function processData(config, options = {}) {
     }
 
     const errorMessage = error && error.message ? error.message : String(error);
-    Logger.log(`Sync failed: ${errorMessage}`);
+    const errorStatus = error && error.code === 'RATE_LIMIT' ? 'rate_limited' : 'error';
+    Logger.log(`Sync failed (${errorStatus}): ${errorMessage}`);
     if (shouldRecordStatus) {
-      recordSyncStatus('error', 0, errorMessage, interactive);
+      recordSyncStatus(errorStatus, 0, errorMessage, interactive);
     }
     if (interactive) {
       ui.alert(`Strava sync failed: ${errorMessage}`);
     }
-    return { status: 'error', rideCount: 0, error: errorMessage };
+    return { status: errorStatus, rideCount: 0, error: errorMessage };
   } finally {
     lock.releaseLock();
   }
@@ -614,56 +687,241 @@ function convertToEpoch(dateString) {
 }
 
 const stravaApi = {
+  _lastRateLimit: null,
+
   // Fetches any activities after the last recorded activity.
   fetchAthleteActivities() {
     const lastRideEpoch = getLastRideEpoch();
-    const endpoint = `/athlete/activities?after=${lastRideEpoch}&per_page=200`;
+    const endpoint = `/athlete/activities?after=${lastRideEpoch}&per_page=${STRAVA_PER_PAGE}`;
     return this._fetch(endpoint);
   },
 
-  // Fetches all activities from the user's Strava history using the paginated fetcher.
-  fetchAllAthleteActivities() {
+  // Fetches all activities from the user's Strava history using the checkpointed paginated fetcher.
+  fetchAllAthleteActivities(options = {}) {
     const baseEndpoint = '/athlete/activities';
-    const allActivities = this._fetchAllPages(baseEndpoint);
-    Logger.log(`Finished fetching. Total activities found: ${allActivities.length}`);
-    return allActivities;
+    const result = this._fetchAllPages(baseEndpoint, options);
+    Logger.log(
+      `Finished fetching ${baseEndpoint}. Activities fetched: ${result.items.length} ` +
+      `(completed: ${result.completed}, stopReason: ${result.stopReason}` +
+      `${result.nextPage ? `, nextPage: ${result.nextPage}` : ''})`
+    );
+    return {
+      ...result,
+      endpoint: baseEndpoint,
+    };
   },
 
-  // Fetches all efforts for a given segment using the paginated fetcher.
-  fetchSegmentEfforts(segmentId) {
+  // Fetches all efforts for a given segment using the checkpointed paginated fetcher.
+  fetchSegmentEfforts(segmentId, options = {}) {
     const baseEndpoint = `/segments/${segmentId}/all_efforts`;
-    const allEfforts = this._fetchAllPages(baseEndpoint);
-    Logger.log(`Finished fetching. Total efforts found for segment ${segmentId}: ${allEfforts.length}`);
+    const result = this._fetchAllPages(baseEndpoint, options);
+    Logger.log(
+      `Finished fetching segment ${segmentId}. Efforts fetched: ${result.items.length} ` +
+      `(completed: ${result.completed}, stopReason: ${result.stopReason}` +
+      `${result.nextPage ? `, nextPage: ${result.nextPage}` : ''})`
+    );
 
-    // Attach segmentId to the response for later use in the formatter.
-    return allEfforts.length > 0 ? {
-      efforts: allEfforts,
-      segmentId
-    } : null;
+    return {
+      ...result,
+      endpoint: baseEndpoint,
+      efforts: result.items,
+      segmentId,
+    };
   },
 
-  // Utility for fetching all pages for an endpoint from the Strava API.
-  _fetchAllPages(baseEndpoint) {
+  // Utility for fetching paginated endpoints with early stop, rate-limit guards, and a 4.5-minute time budget.
+  _fetchAllPages(baseEndpoint, options = {}) {
+    const perPage = options.perPage || STRAVA_PER_PAGE;
+    const timeBudgetMs = options.timeBudgetMs !== undefined ? options.timeBudgetMs : PAGINATION_TIME_BUDGET_MS;
+    const startTime = Date.now();
+    let page = options.startPage !== undefined ? options.startPage : getPaginationCursor(baseEndpoint);
     let allItems = [];
-    let page = 1;
-    let moreData = true;
+    let pagesFetched = 0;
 
-    while (moreData) {
-      const endpoint = `${baseEndpoint}?page=${page}&per_page=200`;
+    while (true) {
+      if (pagesFetched > 0 && Date.now() - startTime >= timeBudgetMs) {
+        Logger.log(`Stopping pagination for ${baseEndpoint} before page ${page}: time budget (${timeBudgetMs} ms) reached.`);
+        return {
+          items: allItems,
+          nextPage: page,
+          completed: false,
+          stopReason: 'time_budget',
+        };
+      }
+
+      const endpoint = `${baseEndpoint}?page=${page}&per_page=${perPage}`;
       Logger.log(`Fetching page ${page} for ${baseEndpoint}...`);
-      const items = this._fetch(endpoint);
 
-      if (items && items.length > 0) {
-        allItems = allItems.concat(items);
-        page++;
-      } else {
-        moreData = false;
+      let items;
+      try {
+        items = this._fetch(endpoint);
+      } catch (error) {
+        if (error && error.code === 'RATE_LIMIT' && pagesFetched > 0) {
+          Logger.log(`Stopping pagination for ${baseEndpoint} at page ${page} due to rate limit: ${error.message}`);
+          return {
+            items: allItems,
+            nextPage: page,
+            completed: false,
+            stopReason: 'rate_limit',
+          };
+        }
+        throw error;
+      }
+
+      pagesFetched++;
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return {
+          items: allItems,
+          nextPage: null,
+          completed: true,
+          stopReason: 'completed',
+        };
+      }
+
+      allItems = allItems.concat(items);
+      page++;
+
+      // Stop immediately on a partial final page to skip an unnecessary trailing request.
+      if (items.length < perPage) {
+        return {
+          items: allItems,
+          nextPage: null,
+          completed: true,
+          stopReason: 'completed',
+        };
+      }
+
+      if (this._lastRateLimit && this._lastRateLimit.quotaFull) {
+        Logger.log(
+          `Stopping pagination for ${baseEndpoint} before page ${page}: Strava rate limit quota reached ` +
+          `(15m: ${this._lastRateLimit.shortUsage}/${this._lastRateLimit.shortLimit}, ` +
+          `daily: ${this._lastRateLimit.dailyUsage}/${this._lastRateLimit.dailyLimit}).`
+        );
+        return {
+          items: allItems,
+          nextPage: page,
+          completed: false,
+          stopReason: 'rate_limit',
+        };
+      }
+
+      if (Date.now() - startTime >= timeBudgetMs) {
+        Logger.log(`Stopping pagination for ${baseEndpoint} before page ${page}: time budget (${timeBudgetMs} ms) reached.`);
+        return {
+          items: allItems,
+          nextPage: page,
+          completed: false,
+          stopReason: 'time_budget',
+        };
       }
     }
-    return allItems;
   },
 
-  // Utility for fetching a page from the Strava API.
+  // Truncates response bodies for readable error messages and logs.
+  _truncateBody(text, maxLength = ERROR_BODY_MAX_LENGTH) {
+    const normalized = String(text === null || text === undefined ? '' : text).trim();
+    if (normalized.length <= maxLength) {
+      return normalized;
+    }
+    return `${normalized.slice(0, maxLength)}...`;
+  },
+
+  // Looks up an HTTP response header case-insensitively.
+  _getHeader(headers, targetName) {
+    if (!headers || typeof headers !== 'object') {
+      return null;
+    }
+    const targetLower = targetName.toLowerCase();
+    const keys = Object.keys(headers);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() === targetLower) {
+        const value = headers[keys[i]];
+        return Array.isArray(value) ? value[0] : value;
+      }
+    }
+    return null;
+  },
+
+  // Parses Strava X-RateLimit-Usage and X-RateLimit-Limit headers safely.
+  _parseRateLimitHeaders(response) {
+    if (!response) {
+      return null;
+    }
+    let headers = null;
+    if (typeof response.getHeaders === 'function') {
+      headers = response.getHeaders();
+    } else if (typeof response.getAllHeaders === 'function') {
+      headers = response.getAllHeaders();
+    }
+    if (!headers || typeof headers !== 'object') {
+      return null;
+    }
+
+    const usageHeader = this._getHeader(headers, 'X-RateLimit-Usage');
+    const limitHeader = this._getHeader(headers, 'X-RateLimit-Limit');
+    if (typeof usageHeader !== 'string' || typeof limitHeader !== 'string') {
+      return null;
+    }
+
+    const parsePair = (raw) => {
+      const parts = raw.split(',');
+      if (parts.length !== 2) {
+        return null;
+      }
+      const firstStr = parts[0].trim();
+      const secondStr = parts[1].trim();
+      if (!firstStr || !secondStr) {
+        return null;
+      }
+      const first = Number(firstStr);
+      const second = Number(secondStr);
+      if (!Number.isFinite(first) || !Number.isFinite(second) || first < 0 || second < 0) {
+        return null;
+      }
+      return [first, second];
+    };
+
+    const usage = parsePair(usageHeader);
+    const limit = parsePair(limitHeader);
+    if (!usage || !limit || limit[0] <= 0 || limit[1] <= 0) {
+      return null;
+    }
+
+    const [shortUsage, dailyUsage] = usage;
+    const [shortLimit, dailyLimit] = limit;
+
+    return {
+      shortUsage,
+      dailyUsage,
+      shortLimit,
+      dailyLimit,
+      shortExceeded: shortUsage >= shortLimit,
+      dailyExceeded: dailyUsage >= dailyLimit,
+      quotaFull: shortUsage >= shortLimit || dailyUsage >= dailyLimit,
+      shortRatio: shortUsage / shortLimit,
+      dailyRatio: dailyUsage / dailyLimit,
+    };
+  },
+
+  // Builds a structured HTTP Error containing status, endpoint, and truncated response body.
+  _createHttpError(status, endpoint, rawBody, code, rateLimit) {
+    const truncatedBody = this._truncateBody(rawBody);
+    const message = truncatedBody
+      ? `Strava API request failed with HTTP ${status} for ${endpoint}: ${truncatedBody}`
+      : `Strava API request failed with HTTP ${status} for ${endpoint}`;
+    const error = new Error(message);
+    error.code = code;
+    error.status = status;
+    error.endpoint = endpoint;
+    error.body = truncatedBody;
+    if (rateLimit) {
+      error.rateLimit = rateLimit;
+    }
+    return error;
+  },
+
+  // Utility for fetching a page from the Strava API with structured errors, rate-limit guards, and bounded retries.
   _fetch(endpoint) {
     const service = getStravaService();
     const options = {
@@ -672,22 +930,59 @@ const stravaApi = {
       },
       muteHttpExceptions: true,
     };
-    const response = UrlFetchApp.fetch(`${API_BASE_URL}${endpoint}`, options);
-    const responseCode = response.getResponseCode();
 
-    if (responseCode === 200) {
-      return JSON.parse(response.getContentText());
-    }
+    for (let attempt = 0; attempt <= FETCH_MAX_RETRIES; attempt++) {
+      const response = UrlFetchApp.fetch(`${API_BASE_URL}${endpoint}`, options);
+      const responseCode = response.getResponseCode();
+      const rawBody = typeof response.getContentText === 'function' ? response.getContentText() : '';
+      const rateLimit = this._parseRateLimitHeaders(response);
+      this._lastRateLimit = rateLimit;
 
-    Logger.log(`API request failed for ${endpoint} with status ${responseCode}: ${response.getContentText()}`);
-    if (responseCode === 401) {
-      const authError = new Error(`Strava API returned HTTP 401 for ${endpoint}`);
-      authError.code = 'UNAUTHORIZED';
-      throw authError;
+      if (responseCode === 200) {
+        const data = JSON.parse(rawBody);
+        if (
+          rateLimit &&
+          !rateLimit.quotaFull &&
+          (rateLimit.shortRatio >= RATE_LIMIT_THROTTLE_RATIO || rateLimit.dailyRatio >= RATE_LIMIT_THROTTLE_RATIO)
+        ) {
+          Logger.log(
+            `Approaching Strava rate limit (15m: ${rateLimit.shortUsage}/${rateLimit.shortLimit}, ` +
+            `daily: ${rateLimit.dailyUsage}/${rateLimit.dailyLimit}); throttling for ${RATE_LIMIT_THROTTLE_MS} ms.`
+          );
+          Utilities.sleep(RATE_LIMIT_THROTTLE_MS);
+        }
+        return data;
+      }
+
+      const truncatedBody = this._truncateBody(rawBody);
+      Logger.log(
+        `API request failed for ${endpoint} with status ${responseCode} ` +
+        `(attempt ${attempt + 1}/${FETCH_MAX_RETRIES + 1}): ${truncatedBody}`
+      );
+
+      if (responseCode === 401) {
+        throw this._createHttpError(401, endpoint, rawBody, 'UNAUTHORIZED', rateLimit);
+      }
+
+      const isTransient = responseCode === 429 || (responseCode >= 500 && responseCode < 600);
+      if (responseCode === 429 && rateLimit && rateLimit.quotaFull) {
+        Logger.log(
+          `Strava rate limit quota full (15m: ${rateLimit.shortUsage}/${rateLimit.shortLimit}, ` +
+          `daily: ${rateLimit.dailyUsage}/${rateLimit.dailyLimit}); aborting ${endpoint}.`
+        );
+        throw this._createHttpError(429, endpoint, rawBody, 'RATE_LIMIT', rateLimit);
+      }
+
+      if (isTransient && attempt < FETCH_MAX_RETRIES) {
+        const delayMs = Math.min(FETCH_BASE_BACKOFF_MS * Math.pow(2, attempt), FETCH_MAX_BACKOFF_MS);
+        Logger.log(`Retrying ${endpoint} after HTTP ${responseCode} in ${delayMs} ms...`);
+        Utilities.sleep(delayMs);
+        continue;
+      }
+
+      const errorCode = responseCode === 429 ? 'RATE_LIMIT' : 'API_ERROR';
+      throw this._createHttpError(responseCode, endpoint, rawBody, errorCode, rateLimit);
     }
-    const apiError = new Error(`Strava API request failed with HTTP ${responseCode} for ${endpoint}`);
-    apiError.code = 'API_ERROR';
-    throw apiError;
   }
 };
 
@@ -706,9 +1001,13 @@ const ui = {
     return (button === sheetUi.Button.OK && segmentId) ? segmentId : null;
   },
 
-  // Shows a pop-up alert box in the spreadsheet.
+  // Shows a pop-up alert box in the spreadsheet, guarded for headless trigger contexts.
   alert(message) {
-    SpreadsheetApp.getUi().alert(message);
+    try {
+      SpreadsheetApp.getUi().alert(message);
+    } catch (error) {
+      Logger.log(`Skipped UI alert (no active UI context): ${message}`);
+    }
   },
 
   // Guides users to configure Strava API credentials before syncing or authorizing.
