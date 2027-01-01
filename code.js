@@ -3,6 +3,7 @@ const METERS_TO_MILES = 0.000621371;
 const METERS_TO_FEET = 3.28084;
 const M_PER_S_TO_MPH = 2.23694;
 const LAST_RIDE_UTC_EPOCH_KEY = 'LAST_RIDE_UTC_EPOCH';
+const FALLBACK_UTC_LOOKBACK_SECONDS = 14 * 3600;
 const SCHEDULED_RIDE_SYNC_HANDLER = 'runScheduledRideProcessing';
 const SYNC_LOCK_TIMEOUT_MS = 0;
 const STRAVA_PER_PAGE = 200;
@@ -194,21 +195,23 @@ function resetStravaAuth() {
 
   getStravaService().reset();
   clearAllPaginationCursors();
+  clearLastRideEpoch();
   ui.alert(
     'Strava authorization has been reset.\n\n' +
     'Next step: run "Strava > Setup > Authorize Strava" to reconnect your Strava account.'
   );
 }
 
-// Clears all saved pagination cursors so the next full backfill starts from the beginning.
+// Clears all saved pagination cursors and the stored sync cursor so the next import starts fresh.
 function resetBackfillProgress() {
   const clearedCount = clearAllPaginationCursors();
-  if (clearedCount > 0) {
+  const clearedRideCursor = clearLastRideEpoch();
+  if (clearedCount > 0 || clearedRideCursor) {
     ui.alert(
       'Backfill progress has been reset.\n\n' +
       'Next step: run "Strava > Setup > Get all rides" to start a fresh import from the beginning.'
     );
-    return clearedCount;
+    return clearedCount + (clearedRideCursor ? 1 : 0);
   }
 
   ui.alert(
@@ -1040,6 +1043,19 @@ function saveLastRideEpoch(epochSeconds) {
   PropertiesService.getDocumentProperties().setProperty(LAST_RIDE_UTC_EPOCH_KEY, String(normalized));
 }
 
+// Clears the stored maximum synced UTC ride epoch from document properties.
+function clearLastRideEpoch() {
+  const docProps = PropertiesService.getDocumentProperties();
+  if (!docProps || typeof docProps.deleteProperty !== 'function') {
+    return false;
+  }
+  const hadStoredCursor = typeof docProps.getProperty === 'function'
+    ? docProps.getProperty(LAST_RIDE_UTC_EPOCH_KEY) !== null
+    : false;
+  docProps.deleteProperty(LAST_RIDE_UTC_EPOCH_KEY);
+  return hadStoredCursor;
+}
+
 // Computes the maximum valid UTC start_date epoch (in seconds) across a list of Strava activities.
 function getMaxActivityUtcEpoch(activities) {
   if (!Array.isArray(activities) || activities.length === 0) {
@@ -1081,17 +1097,17 @@ function sortActivitiesByUtcStartDateAsc(activities) {
 
 // Fetches the UTC epoch time (seconds) from the stored cursor or falls back to scanning column A of raw_data.
 function getLastRideEpoch() {
-  const storedEpoch = getStoredLastRideEpoch();
-  if (storedEpoch !== null) {
-    return storedEpoch;
-  }
-
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('raw_data');
 
   // If sheet doesn't exist or has only a header, fetch all activities.
   if (!sheet || sheet.getLastRow() <= 1) {
     Logger.log('No activities found. Defaulting to fetch all activities.');
     return 0;
+  }
+
+  const storedEpoch = getStoredLastRideEpoch();
+  if (storedEpoch !== null) {
+    return storedEpoch;
   }
 
   const dateValues = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
@@ -1103,7 +1119,7 @@ function getLastRideEpoch() {
     }
   }
 
-  return maxEpoch;
+  return maxEpoch > 0 ? Math.max(0, maxEpoch - FALLBACK_UTC_LOOKBACK_SECONDS) : 0;
 }
 
 // Converts a Date object or date string to UTC epoch time in whole seconds.
