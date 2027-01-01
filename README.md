@@ -47,8 +47,8 @@ Own your Strava ride data using everyone's favorite database: Google Sheets.
 
 1. *(Optional)* Select **Strava > Setup > Create rides sheet** to create `raw_data` with its 14-column header schema, or **Strava > Setup > Create segment efforts sheet** to create `segment_effort_data` with its 4-column header schema. (Syncing into a blank spreadsheet also auto-creates the target sheet with frozen headers, and upgrades existing legacy sheets in place.)
 2. *(Optional)* Select **Strava > Setup > Create roll-up sheets** to create `monthly_data`, `yearly_data`, `gear_data`, and `friends_data` with starter formulas.
-3. Select **Strava > Setup > Get all rides** to import your full multi-sport Strava activity history into `raw_data` (existing rows are deduplicated automatically).
-4. Going forward, use **Strava > Update > Get new rides** to append only new activities recorded after the latest entry in `raw_data`, or **Strava > Update > Get segment efforts** to import deduplicated efforts for a specific segment ID.
+3. Select **Strava > Setup > Get all rides** to import your full multi-sport Strava activity history into `raw_data` (existing rows are deduplicated automatically, and changed activities are updated in place across columns `A:N`).
+4. Going forward, use **Strava > Update > Get new rides** to import new activities and automatically refresh recent activities from the last 7 days in place (updating edited names, gear IDs, sport types, and metrics without duplicating rows), or **Strava > Update > Get segment efforts** to import deduplicated efforts for a specific segment ID.
 
 ### 6. Enable automatic background syncing (optional)
 
@@ -57,7 +57,8 @@ Keep `raw_data` and connected Looker Studio dashboards fresh without opening the
 1. Select **Strava > Automation > Enable hourly sync** or **Strava > Automation > Enable daily sync**.
    - Re-running either option replaces any prior ride sync trigger so only one schedule is active at a time.
    - Overlapping manual and scheduled runs are guarded by `LockService` to prevent duplicate rows.
-2. Select **Strava > Automation > View sync status** at any time to see the active schedule, last run timestamp, status, and imported ride count (or re-authorization instructions if your Strava token expired).
+   - Each incremental run automatically re-checks the last 7 days of activities so post-upload Strava edits (such as renaming a ride, assigning gear, or changing sport type) propagate to `raw_data`, `gear_data`, and Looker Studio automatically.
+2. Select **Strava > Automation > View sync status** at any time to see the active schedule, last run timestamp, status, and imported/updated ride counts (or re-authorization instructions if your Strava token expired).
 3. Select **Strava > Automation > Disable auto-sync** to pause automatic imports and remove all scheduled ride triggers.
 
 > **Note:** Segment effort imports (**Strava > Update > Get segment efforts**) remain manual because they prompt for a segment ID.
@@ -73,7 +74,9 @@ If you rotate your Strava Client Secret, change scopes, or encounter a `401` aut
 
 ## `raw_data` Column Schema
 
-`Strava > Setup > Create rides sheet` (and automatic sheet initialization) creates `raw_data` with the following 14 columns aligned with `setupRidesSheet` and `formatRideData` in `code.js`. Columns `A` through `L` remain unchanged for existing roll-up formulas and Looker Studio dashboards, while columns `M` and `N` provide stable IDs and multi-sport labels:
+`Strava > Setup > Create rides sheet` (and automatic sheet initialization) creates `raw_data` with the following 14 columns aligned with `setupRidesSheet` and `formatRideData` in `code.js`. Columns `A` through `L` remain unchanged for existing roll-up formulas and Looker Studio dashboards, while columns `M` and `N` provide stable IDs and multi-sport labels.
+
+> **Sync & Custom Columns Note:** Canonical columns `A:N` stay synchronized with Strava as the source of truth. During incremental 7-day lookback syncs (**Get new rides** / auto-sync) and full backfills (**Get all rides**), changed activities are updated in place across columns `A:N` (manual edits directly inside `A:N` may be overwritten when a ride is re-fetched). Unchanged activities are skipped without writing, and any custom user columns added in column `O` and beyond are always preserved untouched.
 
 | Column | Header | Description / Units |
 | --- | --- | --- |

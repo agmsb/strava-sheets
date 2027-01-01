@@ -1221,10 +1221,11 @@ describe('UTC sync cursor, fallback scan, chronological backfill sorting, and in
     expect(env.sheets.raw_data.rows[1][0]).toBe('2025-07-11T07:30:00Z');
     expect(env.sheets.raw_data.rows[2][0]).toBe('2025-07-12T09:15:00Z');
 
-    // Subsequent incremental sync queries Strava with the exact stored UTC epoch (no +25200s).
+    // Subsequent incremental sync queries Strava with the stored UTC epoch minus the 7-day lookback window (no +25200s PT offset).
+    const expectedLookbackEpoch = expectedUtcEpoch - 7 * 24 * 60 * 60;
     env.context.runRideProcessing();
     expect(env.fetchMock.mock.calls[1][0]).toBe(
-      `https://www.strava.com/api/v3/athlete/activities?after=${expectedUtcEpoch}&page=1&per_page=200`
+      `https://www.strava.com/api/v3/athlete/activities?after=${expectedLookbackEpoch}&page=1&per_page=200`
     );
   });
 
@@ -1407,17 +1408,18 @@ describe('UTC sync cursor, fallback scan, chronological backfill sorting, and in
     const page2 = Array.from({ length: 200 }, (_, i) => makeTimedRide(201 + i));
     const page3 = Array.from({ length: 25 }, (_, i) => makeTimedRide(401 + i));
 
+    const expectedLookbackEpoch = baseEpoch - 7 * 24 * 60 * 60;
     const env = createAppsScriptEnv({
       rawDataSheet: null,
       documentProperties: { LAST_RIDE_UTC_EPOCH: String(baseEpoch) },
       fetchImpl: (url) => {
-        if (url === `https://www.strava.com/api/v3/athlete/activities?after=${baseEpoch}&page=1&per_page=200`) {
+        if (url === `https://www.strava.com/api/v3/athlete/activities?after=${expectedLookbackEpoch}&page=1&per_page=200`) {
           return createHttpResponse(200, page1);
         }
-        if (url === `https://www.strava.com/api/v3/athlete/activities?after=${baseEpoch}&page=2&per_page=200`) {
+        if (url === `https://www.strava.com/api/v3/athlete/activities?after=${expectedLookbackEpoch}&page=2&per_page=200`) {
           return createHttpResponse(200, page2);
         }
-        if (url === `https://www.strava.com/api/v3/athlete/activities?after=${baseEpoch}&page=3&per_page=200`) {
+        if (url === `https://www.strava.com/api/v3/athlete/activities?after=${expectedLookbackEpoch}&page=3&per_page=200`) {
           return createHttpResponse(200, page3);
         }
         throw new Error(`Unexpected request URL: ${url}`);
@@ -1529,5 +1531,336 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
     expect(env.uiAlerts).toHaveLength(1);
     expect(env.uiAlerts[0]).toContain('Created roll-up sheets: yearly_data, friends_data.');
     expect(env.uiAlerts[0]).toContain('Skipped existing sheets: monthly_data, gear_data.');
+  });
+});
+
+describe('automatic recent lookback, in-place canonical upsert, custom column preservation, and status reporting', () => {
+  const SEVEN_DAYS_SECONDS = 7 * 24 * 60 * 60;
+
+  it('computes bounded 7-day lookback epoch and clamps at 0 for small or empty cursors', () => {
+    const env = createAppsScriptEnv();
+    const baseEpoch = Math.floor(Date.parse('2025-07-15T12:00:00Z') / 1000);
+
+    expect(env.context.getIncrementalAfterEpoch(baseEpoch)).toBe(baseEpoch - SEVEN_DAYS_SECONDS);
+    expect(env.context.getIncrementalAfterEpoch(1000)).toBe(0);
+    expect(env.context.getIncrementalAfterEpoch(0)).toBe(0);
+    expect(env.context.getIncrementalAfterEpoch(null)).toBe(0);
+    expect(env.context.getIncrementalAfterEpoch(baseEpoch, 86400)).toBe(baseEpoch - 86400);
+  });
+
+  it('updates Name, Gear ID, and Sport Type in place during incremental sync without duplicates while keeping LAST_RIDE_UTC_EPOCH monotonic', () => {
+    const ride1Epoch = Math.floor(Date.parse('2025-07-10T08:00:00Z') / 1000);
+    const ride2Epoch = Math.floor(Date.parse('2025-07-12T08:00:00Z') / 1000);
+    const ride1Initial = {
+      ...makeRide(701, 'Ride'),
+      sport_type: 'Ride',
+      name: 'Morning Ride',
+      gear_id: '',
+      start_date: '2025-07-10T08:00:00Z',
+      start_date_local: '2025-07-10T08:00:00Z',
+    };
+    const ride2Initial = {
+      ...makeRide(702, 'Ride'),
+      sport_type: 'Ride',
+      name: 'Afternoon Ride',
+      gear_id: 'b100',
+      start_date: '2025-07-12T08:00:00Z',
+      start_date_local: '2025-07-12T08:00:00Z',
+    };
+
+    const ride1Edited = {
+      ...ride1Initial,
+      name: 'Marin Headlands Gravel Loop',
+      gear_id: 'b7595586',
+      sport_type: 'GravelRide',
+    };
+
+    let syncRound = 0;
+    const requestedUrls = [];
+    const env = createAppsScriptEnv({
+      rawDataSheet: null,
+      fetchImpl: (url) => {
+        requestedUrls.push(url);
+        syncRound++;
+        if (syncRound === 1) {
+          return createHttpResponse(200, [ride1Initial, ride2Initial]);
+        }
+        // Second incremental run returns only the older edited ride inside the 7-day lookback window.
+        return createHttpResponse(200, [ride1Edited]);
+      },
+    });
+
+    const firstRun = env.context.runRideProcessing();
+    expect(firstRun).toEqual({ status: 'success', rideCount: 2, updatedCount: 0 });
+    expect(env.docProps.store.LAST_RIDE_UTC_EPOCH).toBe(String(ride2Epoch));
+    expect(env.sheets.raw_data.rows).toHaveLength(3);
+
+    // Next scheduled hourly sync queries with 7-day lookback from ride2Epoch.
+    const secondRun = env.context.runScheduledRideProcessing();
+    expect(secondRun).toEqual({ status: 'success', rideCount: 0, updatedCount: 1 });
+    expect(requestedUrls[1]).toBe(
+      `https://www.strava.com/api/v3/athlete/activities?after=${ride2Epoch - SEVEN_DAYS_SECONDS}&page=1&per_page=200`
+    );
+
+    // High-water mark stays monotonic at ride2Epoch (never moves back to ride1Epoch).
+    expect(env.docProps.store.LAST_RIDE_UTC_EPOCH).toBe(String(ride2Epoch));
+    expect(ride1Epoch).toBeLessThan(ride2Epoch);
+
+    // Row 1 (index 1) was updated in place without creating duplicates; Row 2 is untouched.
+    expect(env.sheets.raw_data.rows).toHaveLength(3);
+    expect(env.sheets.raw_data.rows[1][1]).toBe('Marin Headlands Gravel Loop');
+    expect(env.sheets.raw_data.rows[1][10]).toBe('b7595586');
+    expect(env.sheets.raw_data.rows[1][12]).toBe(701);
+    expect(env.sheets.raw_data.rows[1][13]).toBe('GravelRide');
+    expect(env.sheets.raw_data.rows[2][1]).toBe('Afternoon Ride');
+    expect(env.sheets.raw_data.rows[2][12]).toBe(702);
+  });
+
+  it('performs zero sheet writes and reports no changes when activities inside the lookback window are unchanged across Date, numeric string, and empty cell representations', () => {
+    const fullHeaders = [
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count', 'Activity ID', 'Sport Type',
+    ];
+    // Existing row uses host Date object, formatted numeric strings, and null for optional blank fields.
+    const existingRow = [
+      new Date('2025-07-10T08:00:00.000Z'),
+      'Steady Ride',
+      '60.00',
+      10,
+      '1000.00',
+      11.18,
+      22.37,
+      null,
+      '',
+      undefined,
+      'b123',
+      '1',
+      '801',
+      'Ride',
+    ];
+    const sheet = createMockSheet('raw_data', [fullHeaders, existingRow]);
+    const setValuesCalls = [];
+    const origGetRange = sheet.getRange;
+    sheet.getRange = vi.fn((row, col, numRows, numCols) => {
+      const range = origGetRange(row, col, numRows, numCols);
+      const origSetValues = range.setValues;
+      range.setValues = vi.fn((values) => {
+        setValuesCalls.push({ row, col, numRows, numCols, values });
+        return origSetValues(values);
+      });
+      return range;
+    });
+
+    const unchangedActivity = {
+      ...makeRide(801, 'Ride'),
+      sport_type: 'Ride',
+      name: 'Steady Ride',
+      start_date: '2025-07-10T08:00:00Z',
+      start_date_local: '2025-07-10T08:00:00Z',
+      kilojoules: null,
+      average_heartrate: null,
+      max_heartrate: undefined,
+    };
+
+    const storedEpoch = Math.floor(Date.parse('2025-07-10T08:00:00Z') / 1000);
+    const env = createAppsScriptEnv({
+      rawDataSheet: sheet,
+      documentProperties: { LAST_RIDE_UTC_EPOCH: String(storedEpoch) },
+      fetchImpl: () => createHttpResponse(200, [unchangedActivity]),
+    });
+
+    const result = env.context.runScheduledRideProcessing();
+    expect(result).toEqual({ status: 'success', rideCount: 0, updatedCount: 0 });
+    expect(setValuesCalls).toEqual([]);
+    expect(env.scriptProps.store.LAST_SYNC_RIDE_COUNT).toBe('0');
+    expect(env.scriptProps.store.LAST_SYNC_UPDATED_COUNT).toBe('0');
+    expect(env.scriptProps.store.LAST_SYNC_MESSAGE).toBe('No new or updated rides.');
+  });
+
+  it('preserves user-added columns O and beyond during both incremental in-place updates and full backfills', () => {
+    const headersWithCustom = [
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count', 'Activity ID', 'Sport Type',
+      'Custom Notes', 'Riding Group',
+    ];
+    const existingRow1 = [
+      '2025-01-01T08:00:00Z', 'Old Historical Name', 60, 10, 1000, 11.18, 22.37,
+      500, 145, 175, 'b100', 1, 901, 'Ride',
+      'Keep my historical note', 'Weekend Crew',
+    ];
+    const existingRow2 = [
+      '2025-07-12T08:00:00Z', 'Recent Default Name', 60, 10, 1000, 11.18, 22.37,
+      500, 145, 175, '', 1, 902, 'Ride',
+      'Keep my recent note', 'Solo',
+    ];
+    const sheet = createMockSheet('raw_data', [headersWithCustom, existingRow1, existingRow2]);
+
+    const recentEdited = {
+      ...makeRide(902, 'Ride'),
+      start_date: '2025-07-12T08:00:00Z',
+      start_date_local: '2025-07-12T08:00:00Z',
+      name: 'Recent Renamed Ride',
+      gear_id: 'b999',
+      sport_type: 'GravelRide',
+    };
+    const historicalEdited = {
+      ...makeRide(901, 'Ride'),
+      start_date: '2025-01-01T08:00:00Z',
+      start_date_local: '2025-01-01T08:00:00Z',
+      name: 'Updated Historical Name',
+      gear_id: 'b200',
+      sport_type: 'VirtualRide',
+    };
+    const brandNewRide = {
+      ...makeRide(903, 'Run'),
+      start_date: '2025-07-13T08:00:00Z',
+      start_date_local: '2025-07-13T08:00:00Z',
+      name: 'Sunday Trail Run',
+      gear_id: 'g555',
+      sport_type: 'TrailRun',
+    };
+
+    const env = createAppsScriptEnv({
+      rawDataSheet: sheet,
+      documentProperties: {
+        LAST_RIDE_UTC_EPOCH: String(Math.floor(Date.parse('2025-07-12T08:00:00Z') / 1000)),
+      },
+      fetchImpl: (url) => {
+        if (url.includes('?after=')) {
+          return createHttpResponse(200, [recentEdited]);
+        }
+        return createHttpResponse(200, [brandNewRide, recentEdited, historicalEdited]);
+      },
+    });
+
+    // 1. Incremental sync updates row 2 (ID 902) in place and leaves columns O & P intact.
+    const incResult = env.context.runRideProcessing();
+    expect(incResult).toEqual({ status: 'success', rideCount: 0, updatedCount: 1 });
+    expect(sheet.rows[2][1]).toBe('Recent Renamed Ride');
+    expect(sheet.rows[2][10]).toBe('b999');
+    expect(sheet.rows[2][13]).toBe('GravelRide');
+    expect(sheet.rows[2][14]).toBe('Keep my recent note');
+    expect(sheet.rows[2][15]).toBe('Solo');
+
+    // 2. Full backfill updates historical row 1 (ID 901), skips unchanged row 2 (ID 902), and appends new ride (ID 903).
+    const backfillResult = env.context.runAllRideProcessing();
+    expect(backfillResult).toEqual({ status: 'success', rideCount: 1, updatedCount: 1 });
+    expect(sheet.rows).toHaveLength(4);
+    expect(sheet.rows[1][1]).toBe('Updated Historical Name');
+    expect(sheet.rows[1][10]).toBe('b200');
+    expect(sheet.rows[1][13]).toBe('VirtualRide');
+    expect(sheet.rows[1][14]).toBe('Keep my historical note');
+    expect(sheet.rows[1][15]).toBe('Weekend Crew');
+    expect(sheet.rows[2][14]).toBe('Keep my recent note');
+    expect(sheet.rows[2][15]).toBe('Solo');
+    expect(sheet.rows[3][12]).toBe(903);
+    expect(sheet.rows[3][13]).toBe('TrailRun');
+  });
+
+  it('keeps segment_effort_data strictly append-only even if an existing Effort ID is returned with different data', () => {
+    const segSheet = createMockSheet('segment_effort_data', [
+      ['Segment ID', 'Date', 'Elapsed Time (s)', 'Effort ID'],
+      ['4242', '2025-01-02T09:00:00Z', 121, 501],
+    ]);
+
+    const env = createAppsScriptEnv({
+      segmentSheet: segSheet,
+      uiPromptResult: {
+        getSelectedButton: () => 'OK',
+        getResponseText: () => '4242',
+      },
+      fetchImpl: () => createHttpResponse(200, [
+        { id: 501, start_date_local: '2025-01-02T09:00:00Z', elapsed_time: 999 },
+        { id: 502, start_date_local: '2025-01-03T09:00:00Z', elapsed_time: 130 },
+      ]),
+    });
+
+    const result = env.context.runSegmentEffortProcessing();
+    expect(result).toEqual({ status: 'success', rideCount: 1, updatedCount: 0 });
+    expect(segSheet.rows).toHaveLength(3);
+    expect(segSheet.rows[1][2]).toBe(121); // Existing effort was NOT overwritten
+    expect(segSheet.rows[2]).toEqual(['4242', '2025-01-03T09:00:00Z', 130, 502]);
+  });
+
+  it('reports imported and updated ride counts in recordSyncStatus and viewSyncStatus for manual and scheduled runs', () => {
+    const initialRide = {
+      ...makeRide(950, 'Ride'),
+      name: 'Original Name',
+      start_date: '2025-07-10T08:00:00Z',
+      start_date_local: '2025-07-10T08:00:00Z',
+    };
+    const editedRide = {
+      ...initialRide,
+      name: 'Edited Name',
+    };
+    const newRide = {
+      ...makeRide(951, 'GravelRide'),
+      sport_type: 'GravelRide',
+      name: 'New Gravel Ride',
+      start_date: '2025-07-11T08:00:00Z',
+      start_date_local: '2025-07-11T08:00:00Z',
+    };
+
+    let call = 0;
+    const env = createAppsScriptEnv({
+      rawDataSheet: null,
+      fetchImpl: () => {
+        call++;
+        if (call === 1) return createHttpResponse(200, [initialRide]);
+        if (call === 2) return createHttpResponse(200, [editedRide, newRide]);
+        return createHttpResponse(200, [{ ...newRide, gear_id: 'b888' }]);
+      },
+    });
+
+    // Manual run 1: 1 imported, 0 updated
+    env.context.runRideProcessing();
+    env.context.viewSyncStatus();
+    let statusAlert = env.uiAlerts[env.uiAlerts.length - 1];
+    expect(statusAlert).toContain('Mode: manual');
+    expect(statusAlert).toContain('Rides imported: 1');
+    expect(statusAlert).toContain('Rides updated: 0');
+    expect(statusAlert).toContain('Details: Imported 1 new ride.');
+
+    // Scheduled run 2: 1 imported, 1 updated
+    env.context.runScheduledRideProcessing();
+    env.context.viewSyncStatus();
+    statusAlert = env.uiAlerts[env.uiAlerts.length - 1];
+    expect(statusAlert).toContain('Mode: scheduled');
+    expect(statusAlert).toContain('Rides imported: 1');
+    expect(statusAlert).toContain('Rides updated: 1');
+    expect(statusAlert).toContain('Details: Imported 1 new ride and updated 1 existing ride.');
+
+    // Manual run 3: 0 imported, 1 updated
+    env.context.runRideProcessing();
+    env.context.viewSyncStatus();
+    statusAlert = env.uiAlerts[env.uiAlerts.length - 1];
+    expect(statusAlert).toContain('Mode: manual');
+    expect(statusAlert).toContain('Rides imported: 0');
+    expect(statusAlert).toContain('Rides updated: 1');
+    expect(statusAlert).toContain('Details: Updated 1 existing ride.');
+  });
+
+  it('cleans up stale lookback pagination cursors without disturbing a paused full backfill cursor', () => {
+    const storedEpoch = Math.floor(Date.parse('2025-07-15T12:00:00Z') / 1000);
+    const env = createAppsScriptEnv({
+      rawDataSheet: null,
+      documentProperties: { LAST_RIDE_UTC_EPOCH: String(storedEpoch) },
+      userProperties: {
+        'STRAVA_NEXT_PAGE_/athlete/activities': JSON.stringify({ page: 1, before: 1700000000 }),
+        'STRAVA_NEXT_PAGE_/athlete/activities?after=1750000000': JSON.stringify({ page: 2, before: null }),
+      },
+      fetchImpl: () => createHttpResponse(200, []),
+    });
+
+    const result = env.context.runScheduledRideProcessing();
+    expect(result).toEqual({ status: 'success', rideCount: 0, updatedCount: 0 });
+    // Orphaned lookback cursor is cleaned up.
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities?after=1750000000']).toBeUndefined();
+    // Paused full backfill cursor is preserved.
+    expect(env.userProps.store['STRAVA_NEXT_PAGE_/athlete/activities']).toBe(
+      JSON.stringify({ page: 1, before: 1700000000 })
+    );
   });
 });
