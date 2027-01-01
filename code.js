@@ -14,10 +14,14 @@ const RATE_LIMIT_THROTTLE_RATIO = 0.85;
 const RATE_LIMIT_THROTTLE_MS = 1000;
 const ERROR_BODY_MAX_LENGTH = 200;
 const PAGINATION_CURSOR_PREFIX = 'STRAVA_NEXT_PAGE_';
+const RECENT_LOOKBACK_DAYS = 7;
+const RECENT_LOOKBACK_SECONDS = RECENT_LOOKBACK_DAYS * 24 * 60 * 60;
+const INCREMENTAL_ENDPOINT_PREFIX = '/athlete/activities?after=';
 const SYNC_STATUS_KEYS = {
   LAST_RUN_AT: 'LAST_SYNC_RUN_AT',
   LAST_STATUS: 'LAST_SYNC_STATUS',
   LAST_RIDE_COUNT: 'LAST_SYNC_RIDE_COUNT',
+  LAST_UPDATED_COUNT: 'LAST_SYNC_UPDATED_COUNT',
   LAST_MESSAGE: 'LAST_SYNC_MESSAGE',
   LAST_MODE: 'LAST_SYNC_MODE',
   SCHEDULE: 'SYNC_SCHEDULE',
@@ -32,11 +36,13 @@ const SHEET_SCHEMAS = {
     ],
     idColumnIndex: 12, // Column M (Activity ID)
     fallbackKeyColumns: [0, 1], // Date (A) + Name (B) for legacy rows with blank Activity ID
+    upsertById: true,
   },
   segment_effort_data: {
     headers: ['Segment ID', 'Date', 'Elapsed Time (s)', 'Effort ID'],
     idColumnIndex: 3, // Column D (Effort ID)
     fallbackKeyColumns: [0, 1, 2], // Segment ID + Date + Elapsed Time (s) for legacy rows with blank Effort ID
+    upsertById: false,
   },
 };
 
@@ -451,6 +457,7 @@ function viewSyncStatus() {
   const lastRunAt = props.getProperty(SYNC_STATUS_KEYS.LAST_RUN_AT);
   const lastStatus = props.getProperty(SYNC_STATUS_KEYS.LAST_STATUS);
   const lastRideCount = props.getProperty(SYNC_STATUS_KEYS.LAST_RIDE_COUNT);
+  const lastUpdatedCount = props.getProperty(SYNC_STATUS_KEYS.LAST_UPDATED_COUNT);
   const lastMessage = props.getProperty(SYNC_STATUS_KEYS.LAST_MESSAGE);
   const lastMode = props.getProperty(SYNC_STATUS_KEYS.LAST_MODE);
 
@@ -477,6 +484,9 @@ function viewSyncStatus() {
     }
     if (lastRideCount !== null && lastRideCount !== '') {
       lines.push(`Rides imported: ${lastRideCount}`);
+    }
+    if (lastUpdatedCount !== null && lastUpdatedCount !== '') {
+      lines.push(`Rides updated: ${lastUpdatedCount}`);
     }
     if (lastMessage) {
       lines.push(`Details: ${lastMessage}`);
@@ -650,12 +660,33 @@ function clearAllPaginationCursors() {
   return clearedCount;
 }
 
+// Deletes saved incremental /athlete/activities?after=* pagination cursors, optionally preserving one active endpoint.
+function clearIncrementalPaginationCursors(keepEndpoint = null) {
+  const userProps = PropertiesService.getUserProperties();
+  if (!userProps || typeof userProps.getProperties !== 'function') {
+    return 0;
+  }
+
+  const keepKey = keepEndpoint ? getPaginationCursorKey(keepEndpoint) : null;
+  const incrementalKeyPrefix = getPaginationCursorKey(INCREMENTAL_ENDPOINT_PREFIX);
+  const allProps = userProps.getProperties() || {};
+  let clearedCount = 0;
+  Object.keys(allProps).forEach((key) => {
+    if (key.startsWith(incrementalKeyPrefix) && key !== keepKey) {
+      userProps.deleteProperty(key);
+      clearedCount++;
+    }
+  });
+  return clearedCount;
+}
+
 // Records the outcome of a sync run in script properties.
-function recordSyncStatus(status, rideCount, message, interactive) {
+function recordSyncStatus(status, rideCount, message, interactive, updatedCount = 0) {
   PropertiesService.getScriptProperties().setProperties({
     [SYNC_STATUS_KEYS.LAST_RUN_AT]: new Date().toISOString(),
     [SYNC_STATUS_KEYS.LAST_STATUS]: status,
     [SYNC_STATUS_KEYS.LAST_RIDE_COUNT]: String(rideCount),
+    [SYNC_STATUS_KEYS.LAST_UPDATED_COUNT]: String(updatedCount),
     [SYNC_STATUS_KEYS.LAST_MESSAGE]: message || '',
     [SYNC_STATUS_KEYS.LAST_MODE]: interactive ? 'manual' : 'scheduled',
   });
@@ -693,7 +724,7 @@ function processData(config, options = {}) {
     if (interactive) {
       ui.alert(skipMessage);
     }
-    return { status: 'skipped_locked', rideCount: 0 };
+    return { status: 'skipped_locked', rideCount: 0, updatedCount: 0 };
   }
 
   try {
@@ -701,12 +732,12 @@ function processData(config, options = {}) {
       const msg = 'Strava API credentials are not configured. Run "Strava > Setup > Configure Strava API".';
       Logger.log(msg);
       if (shouldRecordStatus) {
-        recordSyncStatus('missing_credentials', 0, msg, interactive);
+        recordSyncStatus('missing_credentials', 0, msg, interactive, 0);
       }
       if (interactive) {
         ui.showMissingCredentialsDialog();
       }
-      return { status: 'missing_credentials', rideCount: 0 };
+      return { status: 'missing_credentials', rideCount: 0, updatedCount: 0 };
     }
 
     const service = getStravaService();
@@ -714,12 +745,12 @@ function processData(config, options = {}) {
       const msg = 'Strava OAuth access is expired or not authorized. Run "Strava > Setup > Authorize Strava" to reconnect.';
       Logger.log(msg);
       if (shouldRecordStatus) {
-        recordSyncStatus('unauthorized', 0, msg, interactive);
+        recordSyncStatus('unauthorized', 0, msg, interactive, 0);
       }
       if (interactive) {
         return ui.logAuthorizationUrl(service.getAuthorizationUrl());
       }
-      return { status: 'unauthorized', rideCount: 0 };
+      return { status: 'unauthorized', rideCount: 0, updatedCount: 0 };
     }
 
     if (!SHEET_SCHEMAS[config.sheetName]) {
@@ -728,7 +759,7 @@ function processData(config, options = {}) {
         const msg = `Target sheet "${config.sheetName}" does not exist.`;
         Logger.log(msg);
         if (shouldRecordStatus) {
-          recordSyncStatus('missing_sheet', 0, msg, interactive);
+          recordSyncStatus('missing_sheet', 0, msg, interactive, 0);
         }
         if (interactive) {
           ui.alert(
@@ -736,7 +767,7 @@ function processData(config, options = {}) {
             `Next step: create a sheet named "${config.sheetName}" and then re-run this menu item.`
           );
         }
-        return { status: 'missing_sheet', rideCount: 0 };
+        return { status: 'missing_sheet', rideCount: 0, updatedCount: 0 };
       }
     }
 
@@ -744,9 +775,9 @@ function processData(config, options = {}) {
     if (!rawData) {
       Logger.log('No new data to process.');
       if (shouldRecordStatus) {
-        recordSyncStatus('success', 0, 'No new rides to import.', interactive);
+        recordSyncStatus('success', 0, 'No new or updated rides.', interactive, 0);
       }
-      return { status: 'success', rideCount: 0 };
+      return { status: 'success', rideCount: 0, updatedCount: 0 };
     }
 
     ensureSheetReady(config.sheetName);
@@ -754,9 +785,9 @@ function processData(config, options = {}) {
     if (Array.isArray(rawData) && rawData.length === 0) {
       Logger.log('No new data to process.');
       if (shouldRecordStatus) {
-        recordSyncStatus('success', 0, 'No new rides to import.', interactive);
+        recordSyncStatus('success', 0, 'No new or updated rides.', interactive, 0);
       }
-      return { status: 'success', rideCount: 0 };
+      return { status: 'success', rideCount: 0, updatedCount: 0 };
     }
 
     const isPaginated = Boolean(
@@ -766,9 +797,11 @@ function processData(config, options = {}) {
     );
 
     const formattedData = config.formatter(rawData);
-    const writtenCount = formattedData.length > 0
+    const writeResult = formattedData.length > 0
       ? writeDataToSheet(config.sheetName, formattedData, interactive)
-      : 0;
+      : { appendedCount: 0, updatedCount: 0 };
+    const writtenCount = writeResult.appendedCount;
+    const updatedCount = writeResult.updatedCount;
 
     if (config.sheetName === 'raw_data') {
       const fetchedActivities = Array.isArray(rawData)
@@ -786,20 +819,32 @@ function processData(config, options = {}) {
     if (isPaginated) {
       if (rawData.completed) {
         clearPaginationCursor(rawData.endpoint);
+        if (
+          rawData.endpoint.startsWith(INCREMENTAL_ENDPOINT_PREFIX) ||
+          rawData.endpoint === '/athlete/activities'
+        ) {
+          clearIncrementalPaginationCursors();
+        }
       } else {
         const nextCursor = rawData.nextCursor
           ? normalizePaginationCursor(rawData.nextCursor)
           : (rawData.nextPage ? normalizePaginationCursor(rawData.nextPage) : null);
         if (nextCursor && (nextCursor.before !== null || nextCursor.page > 1)) {
+          if (rawData.endpoint.startsWith(INCREMENTAL_ENDPOINT_PREFIX)) {
+            clearIncrementalPaginationCursors(rawData.endpoint);
+          }
           setPaginationCursor(rawData.endpoint, nextCursor);
           const itemLabel = config.sheetName === 'raw_data' ? 'ride' : 'row';
           const resumeDescription = formatPaginationCursorDetails(nextCursor);
+          const updateSuffix = updatedCount > 0
+            ? ` and updated ${updatedCount} ${itemLabel}${updatedCount === 1 ? '' : 's'}`
+            : '';
           const partialMsg =
-            `Imported ${writtenCount} ${itemLabel}${writtenCount === 1 ? '' : 's'} ` +
+            `Imported ${writtenCount} ${itemLabel}${writtenCount === 1 ? '' : 's'}${updateSuffix} ` +
             `before pausing (${rawData.stopReason}). Re-run to resume from ${resumeDescription}.`;
           Logger.log(partialMsg);
           if (shouldRecordStatus) {
-            recordSyncStatus('partial', writtenCount, partialMsg, interactive);
+            recordSyncStatus('partial', writtenCount, partialMsg, interactive, updatedCount);
           }
           if (interactive) {
             ui.alert(partialMsg);
@@ -807,6 +852,7 @@ function processData(config, options = {}) {
           return {
             status: 'partial',
             rideCount: writtenCount,
+            updatedCount,
             nextPage: nextCursor.page,
             nextCursor,
             stopReason: rawData.stopReason,
@@ -815,26 +861,33 @@ function processData(config, options = {}) {
       }
     }
 
-    if (writtenCount > 0) {
-      const msg = `Imported ${writtenCount} new ride${writtenCount === 1 ? '' : 's'}.`;
+    if (writtenCount > 0 || updatedCount > 0) {
+      let msg;
+      if (writtenCount > 0 && updatedCount > 0) {
+        msg = `Imported ${writtenCount} new ride${writtenCount === 1 ? '' : 's'} and updated ${updatedCount} existing ride${updatedCount === 1 ? '' : 's'}.`;
+      } else if (writtenCount > 0) {
+        msg = `Imported ${writtenCount} new ride${writtenCount === 1 ? '' : 's'}.`;
+      } else {
+        msg = `Updated ${updatedCount} existing ride${updatedCount === 1 ? '' : 's'}.`;
+      }
       Logger.log(msg);
       if (shouldRecordStatus) {
-        recordSyncStatus('success', writtenCount, msg, interactive);
+        recordSyncStatus('success', writtenCount, msg, interactive, updatedCount);
       }
-      return { status: 'success', rideCount: writtenCount };
+      return { status: 'success', rideCount: writtenCount, updatedCount };
     }
 
-    Logger.log('No new unique data left to write.');
+    Logger.log('No new or updated data left to write.');
     if (shouldRecordStatus) {
-      recordSyncStatus('success', 0, 'No new rides to import.', interactive);
+      recordSyncStatus('success', 0, 'No new or updated rides.', interactive, 0);
     }
-    return { status: 'success', rideCount: 0 };
+    return { status: 'success', rideCount: 0, updatedCount: 0 };
   } catch (error) {
     if (error && error.code === 'UNAUTHORIZED') {
       const msg = 'Strava rejected the current authorization token (HTTP 401). Run "Strava > Setup > Reset Strava authorization" and "Strava > Setup > Authorize Strava".';
       Logger.log(`${msg}${error.body ? ` Details: ${error.body}` : ''}`);
       if (shouldRecordStatus) {
-        recordSyncStatus('unauthorized', 0, msg, interactive);
+        recordSyncStatus('unauthorized', 0, msg, interactive, 0);
       }
       if (interactive) {
         ui.alert(
@@ -842,19 +895,19 @@ function processData(config, options = {}) {
           'Next step: run "Strava > Setup > Reset Strava authorization" and then "Strava > Setup > Authorize Strava".'
         );
       }
-      return { status: 'unauthorized', rideCount: 0 };
+      return { status: 'unauthorized', rideCount: 0, updatedCount: 0 };
     }
 
     const errorMessage = error && error.message ? error.message : String(error);
     const errorStatus = error && error.code === 'RATE_LIMIT' ? 'rate_limited' : 'error';
     Logger.log(`Sync failed (${errorStatus}): ${errorMessage}`);
     if (shouldRecordStatus) {
-      recordSyncStatus(errorStatus, 0, errorMessage, interactive);
+      recordSyncStatus(errorStatus, 0, errorMessage, interactive, 0);
     }
     if (interactive) {
       ui.alert(`Strava sync failed: ${errorMessage}`);
     }
-    return { status: errorStatus, rideCount: 0, error: errorMessage };
+    return { status: errorStatus, rideCount: 0, updatedCount: 0, error: errorMessage };
   } finally {
     lock.releaseLock();
   }
@@ -919,19 +972,66 @@ function formatSegmentEffortData(efforts, segmentId) {
   ]);
 }
 
-// Normalizes cell values for deduplication keys (handles Date objects, numbers, and ISO strings consistently).
+// Returns true when value is a valid Date-like object across JS realms.
+function isDateObject(value) {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof value.toISOString === 'function' &&
+    typeof value.getTime === 'function' &&
+    !isNaN(value.getTime())
+  );
+}
+
+// Normalizes cell values for deduplication keys and comparisons (handles Date objects, numbers, and ISO strings consistently).
 function normalizeDedupeValue(value) {
   if (value === null || value === undefined) {
     return '';
   }
-  if (
-    (value instanceof Date || Object.prototype.toString.call(value) === '[object Date]') &&
-    typeof value.getTime === 'function' &&
-    !isNaN(value.getTime())
-  ) {
+  if (isDateObject(value)) {
     return value.toISOString().replace(/\.000Z$/, 'Z');
   }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      return '';
+    }
+    return String(Object.is(value, -0) ? 0 : value);
+  }
   return String(value).trim().replace(/\.000Z$/, 'Z');
+}
+
+// Compares an existing sheet cell value with an incoming canonical value across Date objects, numbers, and strings.
+function areCellValuesEqual(existingValue, incomingValue) {
+  const normalizedExisting = normalizeDedupeValue(existingValue);
+  const normalizedIncoming = normalizeDedupeValue(incomingValue);
+
+  if (normalizedExisting === normalizedIncoming) {
+    return true;
+  }
+
+  if (normalizedExisting === '' || normalizedIncoming === '') {
+    return false;
+  }
+
+  if (typeof existingValue === 'number' || typeof incomingValue === 'number') {
+    const existingNum = Number(normalizedExisting);
+    const incomingNum = Number(normalizedIncoming);
+    if (Number.isFinite(existingNum) && Number.isFinite(incomingNum)) {
+      return Math.abs(existingNum - incomingNum) < 1e-9;
+    }
+  }
+
+  return false;
+}
+
+// Compares two rows across the first columnCount canonical columns.
+function areRowsEqual(existingRow, incomingRow, columnCount) {
+  for (let col = 0; col < columnCount; col++) {
+    if (!areCellValuesEqual(existingRow[col], incomingRow[col])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Builds a composite fallback key from the specified column indices for legacy rows without an ID.
@@ -943,7 +1043,7 @@ function buildFallbackKey(row, columnIndices) {
   return parts.some((part) => part !== '') ? parts.join('||') : '';
 }
 
-// Writes deduplicated data to sheet, auto-initializing missing known sheets and upgrading headers in place.
+// Writes deduplicated data to sheet (updating changed canonical rows in place when upsertById is enabled).
 function writeDataToSheet(sheetName, data, interactive = true) {
   const { sheet } = ensureSheetReady(sheetName);
   if (!sheet) {
@@ -955,28 +1055,32 @@ function writeDataToSheet(sheetName, data, interactive = true) {
     if (interactive) {
       ui.alert(message);
     }
-    return 0;
+    return { appendedCount: 0, updatedCount: 0 };
   }
 
   if (!Array.isArray(data) || data.length === 0) {
-    return 0;
+    return { appendedCount: 0, updatedCount: 0 };
   }
 
   const schema = SHEET_SCHEMAS[sheetName];
   let rowsToAppend = data;
+  const updatedRowNumbers = new Set();
 
   if (schema) {
-    const existingIds = new Set();
+    const canonicalColCount = schema.headers.length;
+    const existingById = new Map();
     const existingFallbackKeys = new Set();
     const lastRow = sheet.getLastRow();
 
     if (lastRow > 1) {
-      const existingRows = sheet.getRange(2, 1, lastRow - 1, schema.headers.length).getValues();
+      const existingRows = sheet.getRange(2, 1, lastRow - 1, canonicalColCount).getValues();
       for (let i = 0; i < existingRows.length; i++) {
         const existingRow = existingRows[i];
         const existingId = normalizeDedupeValue(existingRow[schema.idColumnIndex]);
         if (existingId) {
-          existingIds.add(existingId);
+          if (!existingById.has(existingId)) {
+            existingById.set(existingId, { rowNumber: i + 2, values: existingRow });
+          }
         } else {
           const fallbackKey = buildFallbackKey(existingRow, schema.fallbackKeyColumns);
           if (fallbackKey) {
@@ -987,33 +1091,54 @@ function writeDataToSheet(sheetName, data, interactive = true) {
     }
 
     rowsToAppend = [];
+    const pendingAppendIndexById = new Map();
+
     for (let i = 0; i < data.length; i++) {
-      const row = data[i];
+      const row = data[i].slice(0, canonicalColCount);
       const rowId = normalizeDedupeValue(row[schema.idColumnIndex]);
       const fallbackKey = buildFallbackKey(row, schema.fallbackKeyColumns);
 
-      if (rowId && existingIds.has(rowId)) {
+      if (rowId && existingById.has(rowId)) {
+        if (schema.upsertById) {
+          const existingEntry = existingById.get(rowId);
+          if (!areRowsEqual(existingEntry.values, row, canonicalColCount)) {
+            sheet.getRange(existingEntry.rowNumber, 1, 1, canonicalColCount).setValues([row]);
+            existingEntry.values = row;
+            updatedRowNumbers.add(existingEntry.rowNumber);
+          }
+        }
         continue;
       }
+
+      if (rowId && pendingAppendIndexById.has(rowId)) {
+        if (schema.upsertById) {
+          rowsToAppend[pendingAppendIndexById.get(rowId)] = row;
+        }
+        continue;
+      }
+
       if (fallbackKey && existingFallbackKeys.has(fallbackKey)) {
         continue;
       }
 
+      const appendIndex = rowsToAppend.length;
       rowsToAppend.push(row);
       if (rowId) {
-        existingIds.add(rowId);
+        pendingAppendIndexById.set(rowId, appendIndex);
       } else if (fallbackKey) {
         existingFallbackKeys.add(fallbackKey);
       }
     }
   }
 
-  if (rowsToAppend.length === 0) {
-    return 0;
+  if (rowsToAppend.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
   }
 
-  sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
-  return rowsToAppend.length;
+  return {
+    appendedCount: rowsToAppend.length,
+    updatedCount: updatedRowNumbers.size,
+  };
 }
 
 // Reads the stored maximum synced UTC ride epoch from document properties, or null if unset/invalid.
@@ -1106,15 +1231,25 @@ function getLastRideEpoch() {
   return maxEpoch;
 }
 
+// Computes the incremental /athlete/activities `after` epoch by subtracting a bounded lookback window (clamped at 0).
+function getIncrementalAfterEpoch(lastRideEpoch, lookbackSeconds = RECENT_LOOKBACK_SECONDS) {
+  const numericEpoch = Number(lastRideEpoch);
+  if (!Number.isFinite(numericEpoch) || numericEpoch <= 0) {
+    return 0;
+  }
+  const numericLookback = Number(lookbackSeconds);
+  const boundedLookback = Number.isFinite(numericLookback) && numericLookback > 0
+    ? Math.floor(numericLookback)
+    : 0;
+  return Math.max(0, Math.floor(numericEpoch) - boundedLookback);
+}
+
 // Converts a Date object or date string to UTC epoch time in whole seconds.
 function convertToEpoch(dateValue) {
   if (!dateValue) return 0;
 
   let milliseconds;
-  if (
-    (dateValue instanceof Date || Object.prototype.toString.call(dateValue) === '[object Date]') &&
-    typeof dateValue.getTime === 'function'
-  ) {
+  if (isDateObject(dateValue)) {
     milliseconds = dateValue.getTime();
   } else {
     milliseconds = Date.parse(dateValue);
@@ -1127,10 +1262,11 @@ function convertToEpoch(dateValue) {
 const stravaApi = {
   _lastRateLimit: null,
 
-  // Fetches all activities after the last recorded activity using the checkpointed paginated fetcher.
+  // Fetches recent and new activities using a bounded lookback window before the last recorded activity.
   fetchAthleteActivities(options = {}) {
     const lastRideEpoch = getLastRideEpoch();
-    const baseEndpoint = `/athlete/activities?after=${lastRideEpoch}`;
+    const afterEpoch = getIncrementalAfterEpoch(lastRideEpoch, options.lookbackSeconds);
+    const baseEndpoint = `${INCREMENTAL_ENDPOINT_PREFIX}${afterEpoch}`;
     const result = this._fetchAllPages(baseEndpoint, options);
     const sortedItems = sortActivitiesByUtcStartDateAsc(result.items);
     Logger.log(
