@@ -1498,12 +1498,66 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
       ['Friend Name', 'Rides', 'Distance (mi)'],
       [
         '',
-        '=IF(A2="", "", COUNTIF(raw_data!M:M, "*"&A2&"*"))',
-        '=IF(A2="", "", SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D))',
+        '=IF(A2="", "", COUNTIF(raw_data!O:O, "*"&A2&"*"))',
+        '=IF(A2="", "", SUMIF(raw_data!O:O, "*"&A2&"*", raw_data!D:D))',
       ],
     ]);
     expect(friends.numberFormats).toEqual([]);
     expect(friends.setFrozenRows).toHaveBeenCalledWith(1);
+  });
+
+  it('points friends_data formulas at raw_data!O:O on a new spreadsheet with setupRidesSheet', () => {
+    const env = createAppsScriptEnv({ rawDataSheet: null });
+
+    env.context.setupRidesSheet();
+    env.context.setupRollupSheets();
+
+    expect(env.sheets.raw_data.rows[0]).toEqual([
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count', 'Activity ID', 'Sport Type',
+    ]);
+    expect(env.sheets.friends_data.rows[1]).toEqual([
+      '',
+      '=IF(A2="", "", COUNTIF(raw_data!O:O, "*"&A2&"*"))',
+      '=IF(A2="", "", SUMIF(raw_data!O:O, "*"&A2&"*", raw_data!D:D))',
+    ]);
+  });
+
+  it('detects an existing Friends header in raw_data case-insensitively when creating friends_data', () => {
+    const legacyHeadersWithFriends = [
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count', 'friends',
+    ];
+    const env = createAppsScriptEnv({
+      rawDataSheet: createMockSheet('raw_data', [legacyHeadersWithFriends]),
+    });
+
+    env.context.setupRollupSheets();
+
+    expect(env.sheets.friends_data.rows[1]).toEqual([
+      '',
+      '=IF(A2="", "", COUNTIF(raw_data!M:M, "*"&A2&"*"))',
+      '=IF(A2="", "", SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D))',
+    ]);
+
+    const customColHeaders = [
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count', 'Activity ID', 'Sport Type', 'Notes', 'Friends',
+    ];
+    const envCustom = createAppsScriptEnv({
+      rawDataSheet: createMockSheet('raw_data', [customColHeaders]),
+    });
+
+    envCustom.context.setupRollupSheets();
+
+    expect(envCustom.sheets.friends_data.rows[1]).toEqual([
+      '',
+      '=IF(A2="", "", COUNTIF(raw_data!P:P, "*"&A2&"*"))',
+      '=IF(A2="", "", SUMIF(raw_data!P:P, "*"&A2&"*", raw_data!D:D))',
+    ]);
   });
 
   it('skips existing roll-up tabs without overwriting them and reports created and skipped tabs', () => {
@@ -1529,5 +1583,125 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
     expect(env.uiAlerts).toHaveLength(1);
     expect(env.uiAlerts[0]).toContain('Created roll-up sheets: yearly_data, friends_data.');
     expect(env.uiAlerts[0]).toContain('Skipped existing sheets: monthly_data, gear_data.');
+  });
+});
+
+describe('header-based raw_data column resolution for legacy and custom columns', () => {
+  const baseAtoL = [
+    'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+    'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+    'Gear ID', 'Athlete Count',
+  ];
+
+  it('appends Activity ID in N and Sport Type in O without modifying legacy Friends in column M', () => {
+    const legacyRow = [
+      '2025-01-01T08:00:00Z', 'Activity 10', 60, 10, 1000, 11.18, 22.37, 500, 145, 175, 'b123', 2,
+      'Alice Smith, Bob Jones',
+    ];
+    const sheet = createMockSheet('raw_data', [[...baseAtoL, 'Friends'], legacyRow]);
+    const env = createAppsScriptEnv({ rawDataSheet: sheet });
+
+    const { upgradedHeaders } = env.context.ensureSheetReady('raw_data');
+
+    expect(upgradedHeaders).toEqual(['Activity ID', 'Sport Type']);
+    expect(sheet.rows[0]).toEqual([...baseAtoL, 'Friends', 'Activity ID', 'Sport Type']);
+    expect(sheet.rows[1][12]).toBe('Alice Smith, Bob Jones');
+  });
+
+  it('deduplicates legacy rows via (Date, Name), writes Activity ID to N and Sport Type to O, and leaves column M blank for new rows', () => {
+    const legacyRow = [
+      new Date('2025-01-01T08:00:00Z'),
+      'Activity 10',
+      60,
+      10,
+      1000,
+      11.18,
+      22.37,
+      500,
+      145,
+      175,
+      'b123',
+      2,
+      'Alice Smith, Bob Jones',
+    ];
+    const sheet = createMockSheet('raw_data', [[...baseAtoL, 'Friends'], legacyRow]);
+
+    const env = createAppsScriptEnv({
+      rawDataSheet: sheet,
+      fetchImpl: () => createHttpResponse(200, [
+        makeRide(10, 'Ride'), // matches legacy row via Date + Name despite Friends in column M
+        { ...makeRide(11, 'Ride'), sport_type: 'GravelRide' }, // new activity
+      ]),
+    });
+
+    const firstRun = env.context.runAllRideProcessing();
+    expect(firstRun.status).toBe('success');
+    expect(firstRun.rideCount).toBe(1);
+
+    expect(sheet.rows[0]).toEqual([...baseAtoL, 'Friends', 'Activity ID', 'Sport Type']);
+    expect(sheet.rows).toHaveLength(3);
+    // Legacy row untouched
+    expect(sheet.rows[1][1]).toBe('Activity 10');
+    expect(sheet.rows[1][12]).toBe('Alice Smith, Bob Jones');
+    // New row leaves Friends (M) blank and writes Activity ID (N) and Sport Type (O)
+    expect(sheet.rows[2][1]).toBe('Activity 11');
+    expect(sheet.rows[2][12]).toBe('');
+    expect(sheet.rows[2][13]).toBe(11);
+    expect(sheet.rows[2][14]).toBe('GravelRide');
+
+    // Re-running deduplicates both the legacy row (by Date+Name) and new row (by Activity ID in column N)
+    const secondRun = env.context.runAllRideProcessing();
+    expect(secondRun.status).toBe('success');
+    expect(secondRun.rideCount).toBe(0);
+    expect(sheet.rows).toHaveLength(3);
+  });
+
+  it('preserves multiple custom columns and partial legacy headers during upgrades and ride writes', () => {
+    // Sheet with Friends in M, Sport Type already in N, and Notes in O (missing Activity ID)
+    const headers = [...baseAtoL, 'Friends', 'Sport Type', 'Notes'];
+    const existingRow = [
+      '2025-01-01T08:00:00Z', 'Activity 20', 60, 10, 1000, 11.18, 22.37, 500, 145, 175, 'b123', 1,
+      'Carol Lee', 'Ride', 'Windy morning',
+    ];
+    const sheet = createMockSheet('raw_data', [headers, existingRow]);
+
+    const env = createAppsScriptEnv({
+      rawDataSheet: sheet,
+      fetchImpl: () => createHttpResponse(200, [
+        makeRide(20, 'Ride'),
+        { ...makeRide(21, 'Ride'), sport_type: 'VirtualRide' },
+      ]),
+    });
+
+    const result = env.context.runAllRideProcessing();
+    expect(result.status).toBe('success');
+    expect(result.rideCount).toBe(1);
+
+    expect(sheet.rows[0]).toEqual([...baseAtoL, 'Friends', 'Sport Type', 'Notes', 'Activity ID']);
+    expect(sheet.rows[1][12]).toBe('Carol Lee');
+    expect(sheet.rows[1][14]).toBe('Windy morning');
+    expect(sheet.rows[2][12]).toBe(''); // Friends
+    expect(sheet.rows[2][13]).toBe('VirtualRide'); // Sport Type
+    expect(sheet.rows[2][14]).toBe(''); // Notes
+    expect(sheet.rows[2][15]).toBe(21); // Activity ID
+  });
+
+  it('fails safely with a clear error message when duplicate canonical headers appear in raw_data row 1', () => {
+    const duplicateHeaders = [...baseAtoL, 'Activity ID', 'Sport Type', 'activity id'];
+    const sheet = createMockSheet('raw_data', [duplicateHeaders]);
+    const env = createAppsScriptEnv({
+      rawDataSheet: sheet,
+      fetchImpl: () => createHttpResponse(200, [makeRide(30, 'Ride')]),
+    });
+
+    expect(() => env.context.ensureSheetReady('raw_data')).toThrow(
+      /Duplicate canonical header "Activity ID" found in "raw_data" row 1 \(columns M and O\)/
+    );
+
+    const result = env.context.runAllRideProcessing();
+    expect(result.status).toBe('error');
+    expect(result.rideCount).toBe(0);
+    expect(result.error).toContain('Duplicate canonical header "Activity ID"');
+    expect(sheet.rows).toHaveLength(1); // No rows written
   });
 });
