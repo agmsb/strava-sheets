@@ -92,6 +92,8 @@ If you rotate your Strava Client Secret, change scopes, or encounter a `401` aut
 | `M` | `Activity ID` | Stable Strava activity ID used for deduplication |
 | `N` | `Sport Type` | Strava `sport_type` (with fallback to `type`, e.g., `Ride`, `VirtualRide`, `GravelRide`, `EBikeRide`, `Run`) |
 
+> **Custom columns & legacy sheets:** `raw_data` columns are resolved by their row 1 header name during upgrades and ride imports. If you add custom columns (such as `Friends` in column `O` on new sheets, or a legacy `Friends` column in column `M`), your existing columns and values are preserved in place and any missing canonical headers are appended after the last existing header column.
+
 ## `segment_effort_data` Column Schema
 
 `Strava > Setup > Create segment efforts sheet` (and automatic sheet initialization) creates `segment_effort_data` with 4 columns:
@@ -156,15 +158,17 @@ Strava assigns each bike a unique Gear ID in `raw_data!K:K` (for example, `b7595
 
 ### `friends_data`
 
-After adding a `Friends` column in `raw_data!M:M` with comma-separated names (`First Name Last Name`), put each friend's name in column `A` starting at `A2`:
+On new sheets, add a `Friends` column in `raw_data!O:O` with comma-separated names (`First Name Last Name`), then put each friend's name in column `A` starting at `A2`:
 
 ```excel
 // Rides by friend (B2)
-=COUNTIF(raw_data!M:M, "*"&A2&"*")
+=COUNTIF(raw_data!O:O, "*"&A2&"*")
 
 // Distance in miles by friend (C2)
-=SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D)
+=SUMIF(raw_data!O:O, "*"&A2&"*", raw_data!D:D)
 ```
+
+> **Note:** Existing `Friends` columns (such as `raw_data!M:M` on legacy sheets) are preserved by header name. When you run **Strava > Setup > Create roll-up sheets**, `friends_data` automatically detects the column letter of an existing `Friends` header in `raw_data` (case-insensitive) and defaults to `raw_data!O:O` if none exists yet.
 
 ---
 
@@ -183,6 +187,6 @@ You can visualize your imported Strava data immediately by copying the example S
 5. Click **Connect** and verify the field types match the `raw_data` schema:
    - `Date` as Date / Date & Time
    - `Time (min)`, `Distance (mi)`, `Elevation (ft)`, `Avg Speed (mph)`, `Max Speed (mph)`, `Kilojoules`, `Avg Heart Rate`, `Max Heart Rate`, and `Athlete Count` as Numbers
-   - `Name` and `Gear ID` as Text
+   - `Name`, `Gear ID`, `Activity ID`, and `Sport Type` as Text
 6. Click **Add to Report** and then **Copy Report**.
 7. *(Optional)* If you use charts backed by `monthly_data`, `yearly_data`, `gear_data`, or `friends_data`, repeat **Resource > Manage added data sources > Add a data source** for those tabs.

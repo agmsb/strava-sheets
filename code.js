@@ -30,8 +30,9 @@ const SHEET_SCHEMAS = {
       'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
       'Gear ID', 'Athlete Count', 'Activity ID', 'Sport Type',
     ],
-    idColumnIndex: 12, // Column M (Activity ID)
-    fallbackKeyColumns: [0, 1], // Date (A) + Name (B) for legacy rows with blank Activity ID
+    idColumnIndex: 12, // Column M (Activity ID) on canonical sheets
+    fallbackKeyColumns: [0, 1], // Date + Name for legacy rows with blank Activity ID
+    resolveByHeader: true,
   },
   segment_effort_data: {
     headers: ['Segment ID', 'Date', 'Elapsed Time (s)', 'Effort ID'],
@@ -218,6 +219,96 @@ function resetBackfillProgress() {
   return 0;
 }
 
+// Normalizes a header cell value to a trimmed string.
+function normalizeHeaderName(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  return String(value).trim();
+}
+
+// Converts a 0-based column index to an A1-style column letter (e.g., 0 -> A, 12 -> M, 14 -> O).
+function columnIndexToLetter(colIndex) {
+  let index = colIndex;
+  let letter = '';
+  while (index >= 0) {
+    letter = String.fromCharCode((index % 26) + 65) + letter;
+    index = Math.floor(index / 26) - 1;
+  }
+  return letter;
+}
+
+// Reads row 1 headers across at least minColumns or the sheet's full column width.
+function readSheetHeaderRow(sheet, minColumns = 0) {
+  if (!sheet || sheet.getLastRow() === 0) {
+    return [];
+  }
+  const sheetLastCol = typeof sheet.getLastColumn === 'function' ? sheet.getLastColumn() : minColumns;
+  const width = Math.max(sheetLastCol, minColumns);
+  if (width <= 0) {
+    return [];
+  }
+  return sheet.getRange(1, 1, 1, width).getValues()[0] || [];
+}
+
+// Maps each canonical header name in row 1 of a sheet to its 0-based column index and validates uniqueness.
+function resolveSheetHeaders(sheet, sheetName = 'raw_data') {
+  const schema = SHEET_SCHEMAS[sheetName];
+  if (!schema) {
+    return { columnMap: {}, headerRow: [], lastNonEmptyIndex: -1, width: 0 };
+  }
+
+  const headerRow = readSheetHeaderRow(sheet, schema.headers.length);
+  const canonicalByLower = new Map(schema.headers.map((header) => [header.toLowerCase(), header]));
+  const columnMap = {};
+  let lastNonEmptyIndex = -1;
+
+  for (let i = 0; i < headerRow.length; i++) {
+    const normalized = normalizeHeaderName(headerRow[i]);
+    if (!normalized) {
+      continue;
+    }
+    lastNonEmptyIndex = i;
+    const canonicalName = canonicalByLower.get(normalized.toLowerCase());
+    if (canonicalName) {
+      if (Object.prototype.hasOwnProperty.call(columnMap, canonicalName)) {
+        const firstCol = columnIndexToLetter(columnMap[canonicalName]);
+        const duplicateCol = columnIndexToLetter(i);
+        throw new Error(
+          `Duplicate canonical header "${canonicalName}" found in "${sheetName}" row 1 ` +
+          `(columns ${firstCol} and ${duplicateCol}). Please remove or rename the duplicate column.`
+        );
+      }
+      columnMap[canonicalName] = i;
+    }
+  }
+
+  const width = Math.max(lastNonEmptyIndex + 1, schema.headers.length);
+  return {
+    columnMap,
+    headerRow,
+    lastNonEmptyIndex,
+    width,
+  };
+}
+
+// Detects the column letter of an existing Friends header in raw_data (case-insensitive), defaulting to O.
+function resolveFriendsColumnLetter(rawDataSheet) {
+  const defaultColumn = 'O';
+  if (!rawDataSheet || rawDataSheet.getLastRow() === 0) {
+    return defaultColumn;
+  }
+
+  const headerRow = readSheetHeaderRow(rawDataSheet, SHEET_SCHEMAS.raw_data.headers.length);
+  for (let i = 0; i < headerRow.length; i++) {
+    if (normalizeHeaderName(headerRow[i]).toLowerCase() === 'friends') {
+      return columnIndexToLetter(i);
+    }
+  }
+
+  return defaultColumn;
+}
+
 // Ensures a known target sheet exists with frozen canonical headers and upgrades missing trailing headers in place.
 function ensureSheetReady(sheetName) {
   const schema = SHEET_SCHEMAS[sheetName];
@@ -240,6 +331,20 @@ function ensureSheetReady(sheetName) {
     sheet.getRange(1, 1, 1, expectedHeaders.length).setValues([expectedHeaders]);
     sheet.setFrozenRows(1);
     return { sheet, created: false, upgradedHeaders: [...expectedHeaders] };
+  }
+
+  if (schema.resolveByHeader) {
+    const { columnMap, lastNonEmptyIndex } = resolveSheetHeaders(sheet, sheetName);
+    const missingHeaders = expectedHeaders.filter(
+      (header) => !Object.prototype.hasOwnProperty.call(columnMap, header)
+    );
+
+    if (missingHeaders.length > 0) {
+      const startCol = lastNonEmptyIndex + 2; // 1-based column immediately after last non-empty header
+      sheet.getRange(1, startCol, 1, missingHeaders.length).setValues([missingHeaders]);
+    }
+
+    return { sheet, created: false, upgradedHeaders: missingHeaders };
   }
 
   const existingHeaderRow = sheet.getRange(1, 1, 1, expectedHeaders.length).getValues()[0] || [];
@@ -294,6 +399,8 @@ function setupSegmentEffortsSheet() {
 // Creates optional roll-up sheets with starter formulas referencing raw_data.
 function setupRollupSheets() {
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const rawDataSheet = spreadsheet.getSheetByName('raw_data');
+  const friendsColumn = resolveFriendsColumnLetter(rawDataSheet);
   const rollupDefinitions = [
     {
       name: 'monthly_data',
@@ -333,8 +440,8 @@ function setupRollupSheets() {
       headers: ['Friend Name', 'Rides', 'Distance (mi)'],
       starterRow: [
         '',
-        '=IF(A2="", "", COUNTIF(raw_data!M:M, "*"&A2&"*"))',
-        '=IF(A2="", "", SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D))',
+        `=IF(A2="", "", COUNTIF(raw_data!${friendsColumn}:${friendsColumn}, "*"&A2&"*"))`,
+        `=IF(A2="", "", SUMIF(raw_data!${friendsColumn}:${friendsColumn}, "*"&A2&"*", raw_data!D:D))`,
       ],
     },
   ];
@@ -970,15 +1077,33 @@ function writeDataToSheet(sheetName, data, interactive = true) {
     const existingFallbackKeys = new Set();
     const lastRow = sheet.getLastRow();
 
+    let readWidth = schema.headers.length;
+    let sheetIdColIndex = schema.idColumnIndex;
+    let sheetFallbackColIndices = schema.fallbackKeyColumns;
+    let resolvedColumnMap = null;
+
+    if (schema.resolveByHeader) {
+      const resolved = resolveSheetHeaders(sheet, sheetName);
+      resolvedColumnMap = resolved.columnMap;
+      readWidth = resolved.width;
+      const idHeader = schema.headers[schema.idColumnIndex];
+      sheetIdColIndex = resolvedColumnMap[idHeader];
+      sheetFallbackColIndices = schema.fallbackKeyColumns.map(
+        (idx) => resolvedColumnMap[schema.headers[idx]]
+      );
+    }
+
     if (lastRow > 1) {
-      const existingRows = sheet.getRange(2, 1, lastRow - 1, schema.headers.length).getValues();
+      const existingRows = sheet.getRange(2, 1, lastRow - 1, readWidth).getValues();
       for (let i = 0; i < existingRows.length; i++) {
         const existingRow = existingRows[i];
-        const existingId = normalizeDedupeValue(existingRow[schema.idColumnIndex]);
+        const existingId = sheetIdColIndex !== undefined
+          ? normalizeDedupeValue(existingRow[sheetIdColIndex])
+          : '';
         if (existingId) {
           existingIds.add(existingId);
         } else {
-          const fallbackKey = buildFallbackKey(existingRow, schema.fallbackKeyColumns);
+          const fallbackKey = buildFallbackKey(existingRow, sheetFallbackColIndices);
           if (fallbackKey) {
             existingFallbackKeys.add(fallbackKey);
           }
@@ -999,7 +1124,19 @@ function writeDataToSheet(sheetName, data, interactive = true) {
         continue;
       }
 
-      rowsToAppend.push(row);
+      if (resolvedColumnMap) {
+        const projectedRow = new Array(readWidth).fill('');
+        for (let colIdx = 0; colIdx < schema.headers.length; colIdx++) {
+          const targetIdx = resolvedColumnMap[schema.headers[colIdx]];
+          if (targetIdx !== undefined) {
+            projectedRow[targetIdx] = row[colIdx];
+          }
+        }
+        rowsToAppend.push(projectedRow);
+      } else {
+        rowsToAppend.push(row);
+      }
+
       if (rowId) {
         existingIds.add(rowId);
       } else if (fallbackKey) {
