@@ -291,19 +291,88 @@ function setupSegmentEffortsSheet() {
   ui.alert(`The sheet "${sheetName}" already exists. Next step: run "Strava > Update > Get segment efforts".`);
 }
 
-// Creates optional roll-up sheets with starter formulas referencing raw_data.
+// Normalizes a header cell value to a trimmed string.
+function normalizeHeaderName(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  return String(value).trim();
+}
+
+// Converts a 0-based column index to an A1-style column letter (e.g., 0 -> A, 12 -> M, 14 -> O).
+function columnIndexToLetter(colIndex) {
+  let index = colIndex;
+  let letter = '';
+  while (index >= 0) {
+    letter = String.fromCharCode((index % 26) + 65) + letter;
+    index = Math.floor(index / 26) - 1;
+  }
+  return letter;
+}
+
+// Reads row 1 headers across at least minColumns or the sheet's full column width.
+function readSheetHeaderRow(sheet, minColumns = 0) {
+  if (!sheet || sheet.getLastRow() === 0) {
+    return [];
+  }
+  const sheetLastCol = typeof sheet.getLastColumn === 'function' ? sheet.getLastColumn() : minColumns;
+  const width = Math.max(sheetLastCol, minColumns);
+  if (width <= 0) {
+    return [];
+  }
+  return sheet.getRange(1, 1, 1, width).getValues()[0] || [];
+}
+
+// Resolves a single raw_data column letter by row 1 header name (case-insensitive), falling back to defaultColumn.
+function resolveRawDataColumnLetter(rawDataSheet, headerName, defaultColumn) {
+  if (!rawDataSheet || rawDataSheet.getLastRow() === 0) {
+    return defaultColumn;
+  }
+
+  const target = normalizeHeaderName(headerName).toLowerCase();
+  const headerRow = readSheetHeaderRow(rawDataSheet, SHEET_SCHEMAS.raw_data.headers.length);
+  for (let i = 0; i < headerRow.length; i++) {
+    if (normalizeHeaderName(headerRow[i]).toLowerCase() === target) {
+      return columnIndexToLetter(i);
+    }
+  }
+
+  return defaultColumn;
+}
+
+// Resolves raw_data column letters used by roll-up formulas with canonical defaults.
+function resolveRollupSourceColumns(rawDataSheet) {
+  return {
+    date: resolveRawDataColumnLetter(rawDataSheet, 'Date', 'A'),
+    distance: resolveRawDataColumnLetter(rawDataSheet, 'Distance (mi)', 'D'),
+    elevation: resolveRawDataColumnLetter(rawDataSheet, 'Elevation (ft)', 'E'),
+    gearId: resolveRawDataColumnLetter(rawDataSheet, 'Gear ID', 'K'),
+    friends: resolveRawDataColumnLetter(rawDataSheet, 'Friends', 'O'),
+  };
+}
+
+// Creates optional roll-up sheets with dynamic self-expanding array formulas referencing raw_data.
 function setupRollupSheets() {
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const rawDataSheet = spreadsheet.getSheetByName('raw_data');
+  const cols = resolveRollupSourceColumns(rawDataSheet);
+
+  const dateRange = `raw_data!$${cols.date}$2:$${cols.date}`;
+  const distRange = `raw_data!$${cols.distance}$2:$${cols.distance}`;
+  const elevRange = `raw_data!$${cols.elevation}$2:$${cols.elevation}`;
+  const gearRange = `raw_data!$${cols.gearId}$2:$${cols.gearId}`;
+  const friendsRange = `raw_data!$${cols.friends}$2:$${cols.friends}`;
+
   const rollupDefinitions = [
     {
       name: 'monthly_data',
       headers: ['Month (YYYY-MM)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
       columnANumberFormat: '@',
       starterRow: [
-        '',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7))))',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$D$2:$D))',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$E$2:$E))',
+        `=IFERROR(SORT(UNIQUE(FILTER(ARRAYFORMULA(LEFT(TEXT(${dateRange}, "yyyy-mm"), 7)), ${dateRange}<>""))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(${dateRange}, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7))))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(${dateRange}, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7)), ${distRange}))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(${dateRange}, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7)), ${elevRange}))), "")`,
       ],
     },
     {
@@ -311,30 +380,30 @@ function setupRollupSheets() {
       headers: ['Year (YYYY)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
       columnANumberFormat: '@',
       starterRow: [
-        '',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2))))',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$D$2:$D))',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$E$2:$E))',
+        `=IFERROR(SORT(UNIQUE(FILTER(ARRAYFORMULA(LEFT(TEXT(${dateRange}, "yyyy"), 4)), ${dateRange}<>""))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(${dateRange}, "yyyy"), 4)=(""&y))))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(${dateRange}, "yyyy"), 4)=(""&y)), ${distRange}))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(${dateRange}, "yyyy"), 4)=(""&y)), ${elevRange}))), "")`,
       ],
     },
     {
       name: 'gear_data',
       headers: ['Gear ID', 'Gear Name', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
       starterRow: [
+        `=IFERROR(UNIQUE(FILTER(${gearRange}, ${gearRange}<>"")), "")`,
         '',
-        '',
-        '=IF(A2="", "", COUNTIF(raw_data!K:K, A2))',
-        '=IF(A2="", "", SUMIF(raw_data!K:K, A2, raw_data!D:D))',
-        '=IF(A2="", "", SUMIF(raw_data!K:K, A2, raw_data!E:E))',
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, COUNTIF(${gearRange}, g))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, SUMIF(${gearRange}, g, ${distRange}))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, SUMIF(${gearRange}, g, ${elevRange}))), "")`,
       ],
     },
     {
       name: 'friends_data',
       headers: ['Friend Name', 'Rides', 'Distance (mi)'],
       starterRow: [
-        '',
-        '=IF(A2="", "", COUNTIF(raw_data!M:M, "*"&A2&"*"))',
-        '=IF(A2="", "", SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D))',
+        `=IFERROR(LET(names, ARRAYFORMULA(TRIM(TOCOL(ARRAYFORMULA(SPLIT(FILTER(${friendsRange}, ${friendsRange}<>""), ",")), 3))), SORT(UNIQUE(FILTER(names, names<>"")))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(f, COUNTIF(${friendsRange}, "*"&f&"*"))), "")`,
+        `=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(f, SUMIF(${friendsRange}, "*"&f&"*", ${distRange}))), "")`,
       ],
     },
   ];
@@ -366,11 +435,11 @@ function setupRollupSheets() {
     parts.push(`Skipped existing sheets: ${skipped.join(', ')}.`);
   }
 
-  const hasRawData = Boolean(spreadsheet.getSheetByName('raw_data'));
+  const hasRawData = Boolean(rawDataSheet);
   parts.push(
     hasRawData
-      ? 'Next step: enter values in column A (e.g., 2025-01, 2025, Gear ID, or Friend Name) and copy row 2 formulas down.'
-      : 'Next step: run "Strava > Setup > Create rides sheet" to create raw_data before importing rides.'
+      ? 'Roll-up rows expand and update automatically as rides are synced into raw_data (optional: add friendly bike names in gear_data column B).'
+      : 'Next step: run "Strava > Setup > Create rides sheet" to create raw_data before importing rides. Roll-up rows will expand automatically once rides are imported.'
   );
 
   ui.alert(parts.join('\n\n'));
