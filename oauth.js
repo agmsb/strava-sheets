@@ -60,6 +60,48 @@ function getStravaService() {
     .setScope('activity:read_all');
 }
 
+const REQUIRED_STRAVA_ACTIVITY_SCOPES = ['activity:read', 'activity:read_all'];
+
+// Parses granted OAuth scopes from Apps Script callback request parameters into normalized tokens.
+function parseGrantedStravaScopes(request) {
+  if (!request || typeof request !== 'object') {
+    return [];
+  }
+
+  const rawValues = [];
+  if (request.parameter && request.parameter.scope !== undefined && request.parameter.scope !== null) {
+    if (Array.isArray(request.parameter.scope)) {
+      rawValues.push(...request.parameter.scope);
+    } else {
+      rawValues.push(request.parameter.scope);
+    }
+  }
+  if (request.parameters && request.parameters.scope !== undefined && request.parameters.scope !== null) {
+    if (Array.isArray(request.parameters.scope)) {
+      rawValues.push(...request.parameters.scope);
+    } else {
+      rawValues.push(request.parameters.scope);
+    }
+  }
+
+  const scopes = new Set();
+  rawValues.forEach((value) => {
+    String(value)
+      .split(/[\s,]+/)
+      .map((token) => token.trim().toLowerCase())
+      .filter(Boolean)
+      .forEach((token) => scopes.add(token));
+  });
+
+  return Array.from(scopes);
+}
+
+// Returns true when Strava granted at least one activity-read scope required to fetch rides.
+function hasRequiredStravaActivityScope(request) {
+  const grantedScopes = parseGrantedStravaScopes(request);
+  return REQUIRED_STRAVA_ACTIVITY_SCOPES.some((scope) => grantedScopes.includes(scope));
+}
+
 function authCallback(request) {
   if (!hasStravaCredentials()) {
     return HtmlService.createHtmlOutput(
@@ -70,6 +112,14 @@ function authCallback(request) {
   const stravaService = getStravaService();
   const isAuthorized = stravaService.handleCallback(request);
   if (isAuthorized) {
+    if (!hasRequiredStravaActivityScope(request)) {
+      stravaService.reset();
+      return HtmlService.createHtmlOutput(
+        'Authorization incomplete: Strava activity permissions (activity:read or activity:read_all) are required to import rides. ' +
+        'Close this tab, return to your Google Sheet, run "Strava > Setup > Authorize Strava", and keep activity permissions checked on the Strava consent screen.'
+      );
+    }
+
     return HtmlService.createHtmlOutput(
       'Success! Strava is now authorized. You can close this tab and return to your Google Sheet to import rides.'
     );
