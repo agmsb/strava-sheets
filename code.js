@@ -831,7 +831,10 @@ function processData(config, options = {}) {
     return { status: 'success', rideCount: 0 };
   } catch (error) {
     if (error && error.code === 'UNAUTHORIZED') {
-      const msg = 'Strava rejected the current authorization token (HTTP 401). Run "Strava > Setup > Reset Strava authorization" and "Strava > Setup > Authorize Strava".';
+      const msg =
+        'Strava rejected the current authorization token (HTTP 401). ' +
+        'This commonly happens if Strava activity permissions were left unchecked during authorization or if the token expired. ' +
+        'Run "Strava > Setup > Reset Strava authorization" and "Strava > Setup > Authorize Strava" with activity permissions checked.';
       Logger.log(`${msg}${error.body ? ` Details: ${error.body}` : ''}`);
       if (shouldRecordStatus) {
         recordSyncStatus('unauthorized', 0, msg, interactive);
@@ -839,7 +842,8 @@ function processData(config, options = {}) {
       if (interactive) {
         ui.alert(
           'Strava rejected the current authorization token (HTTP 401).\n\n' +
-          'Next step: run "Strava > Setup > Reset Strava authorization" and then "Strava > Setup > Authorize Strava".'
+          'This commonly happens if Strava activity permissions were unchecked on the consent screen or if your token expired.\n\n' +
+          'Next step: run "Strava > Setup > Reset Strava authorization" and then "Strava > Setup > Authorize Strava", keeping activity permissions checked.'
         );
       }
       return { status: 'unauthorized', rideCount: 0 };
@@ -1557,14 +1561,15 @@ const ui = {
         '<p><strong>Apps Script Redirect URI:</strong><br>' +
         `<input type="text" readonly value="${safeRedirectUri}" style="width: 100%; box-sizing: border-box; padding: 6px; font-family: monospace; font-size: 12px;" onclick="this.select()"></p>` +
         '<p><strong>Step 2:</strong> Authorize Strava access:<br>' +
-        `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; margin: 6px 0; padding: 8px 14px; background: #fc4c02; color: #ffffff; text-decoration: none; border-radius: 4px; font-weight: bold;">Authorize with Strava</a></p>` +
+        `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; margin: 6px 0; padding: 8px 14px; background: #fc4c02; color: #ffffff; text-decoration: none; border-radius: 4px; font-weight: bold;">Authorize with Strava</a><br>` +
+        '<small>Keep activity permissions checked on the Strava consent page so rides can be imported.</small></p>' +
         '<p>Or copy and paste this Authorization URL:<br>' +
         `<input type="text" readonly value="${safeUrl}" style="width: 100%; box-sizing: border-box; padding: 6px; font-family: monospace; font-size: 12px;" onclick="this.select()"></p>` +
         '<p><strong>Step 3:</strong> After Strava confirms authorization, close that tab and run <strong>Strava &gt; Setup &gt; Get all rides</strong> (or <strong>Strava &gt; Update &gt; Get new rides</strong>).</p>' +
       '</div>'
     )
       .setWidth(520)
-      .setHeight(330);
+      .setHeight(360);
 
     SpreadsheetApp.getUi().showModalDialog(html, 'Authorize Strava');
   },

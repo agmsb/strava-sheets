@@ -169,6 +169,7 @@ function createAppsScriptEnv(options = {}) {
 
   const logs = [];
   const sleepCalls = [];
+  const htmlOutputs = [];
   const fetchMock = vi.fn(options.fetchImpl || (() => createHttpResponse(200, [])));
   let currentTime = options.initialTime !== undefined ? options.initialTime : 1_000_000;
 
@@ -260,10 +261,15 @@ function createAppsScriptEnv(options = {}) {
       newTrigger: vi.fn(),
     },
     HtmlService: {
-      createHtmlOutput: vi.fn(() => ({
-        setWidth() { return this; },
-        setHeight() { return this; },
-      })),
+      createHtmlOutput: vi.fn((content = '') => {
+        const html = String(content);
+        htmlOutputs.push(html);
+        return {
+          getContent() { return html; },
+          setWidth() { return this; },
+          setHeight() { return this; },
+        };
+      }),
     },
     OAuth2: {
       createService: vi.fn(() => serviceBuilder),
@@ -281,6 +287,9 @@ function createAppsScriptEnv(options = {}) {
     stravaApi: vm.runInContext('stravaApi', context),
     ui: vm.runInContext('ui', context),
     CONFIG: vm.runInContext('CONFIG', context),
+    authCallback: vm.runInContext('authCallback', context),
+    oauthService,
+    htmlOutputs,
     fetchMock,
     sleepCalls,
     logs,
@@ -1529,5 +1538,125 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
     expect(env.uiAlerts).toHaveLength(1);
     expect(env.uiAlerts[0]).toContain('Created roll-up sheets: yearly_data, friends_data.');
     expect(env.uiAlerts[0]).toContain('Skipped existing sheets: monthly_data, gear_data.');
+  });
+});
+
+describe('authCallback Strava activity scope validation and UNAUTHORIZED guidance', () => {
+  it('accepts activity:read_all scope and returns success HTML without resetting', () => {
+    const env = createAppsScriptEnv();
+
+    const output = env.authCallback({
+      parameter: { scope: 'read,activity:read_all' },
+    });
+
+    expect(env.oauthService.handleCallback).toHaveBeenCalledTimes(1);
+    expect(env.oauthService.reset).not.toHaveBeenCalled();
+    expect(output.getContent()).toContain('Success! Strava is now authorized.');
+    expect(env.htmlOutputs).toEqual([output.getContent()]);
+  });
+
+  it('accepts activity:read scope so athletes sharing only public activities can sync', () => {
+    const env = createAppsScriptEnv();
+
+    const output = env.authCallback({
+      parameter: { scope: 'read, activity:read' },
+    });
+
+    expect(env.oauthService.handleCallback).toHaveBeenCalledTimes(1);
+    expect(env.oauthService.reset).not.toHaveBeenCalled();
+    expect(output.getContent()).toContain('Success! Strava is now authorized.');
+  });
+
+  it('accepts activity scopes passed via request.parameters.scope array', () => {
+    const env = createAppsScriptEnv();
+
+    const output = env.authCallback({
+      parameters: { scope: ['read', 'ACTIVITY:READ_ALL'] },
+    });
+
+    expect(env.oauthService.handleCallback).toHaveBeenCalledTimes(1);
+    expect(env.oauthService.reset).not.toHaveBeenCalled();
+    expect(output.getContent()).toContain('Success! Strava is now authorized.');
+  });
+
+  it('rejects read-only scope, resets the OAuth service, and instructs user to keep activity permissions checked', () => {
+    const env = createAppsScriptEnv();
+
+    const output = env.authCallback({
+      parameter: { scope: 'read' },
+    });
+
+    expect(env.oauthService.handleCallback).toHaveBeenCalledTimes(1);
+    expect(env.oauthService.reset).toHaveBeenCalledTimes(1);
+    expect(output.getContent()).toContain('Strava > Setup > Authorize Strava');
+    expect(output.getContent()).toContain('activity permissions');
+    expect(output.getContent()).not.toContain('Success! Strava is now authorized.');
+  });
+
+  it('rejects callbacks with missing or empty scope and resets the OAuth service', () => {
+    for (const request of [{}, { parameter: {} }, { parameter: { scope: '  ,  ' } }]) {
+      const env = createAppsScriptEnv();
+
+      const output = env.authCallback(request);
+
+      expect(env.oauthService.handleCallback).toHaveBeenCalledTimes(1);
+      expect(env.oauthService.reset).toHaveBeenCalledTimes(1);
+      expect(output.getContent()).toContain('Strava > Setup > Authorize Strava');
+      expect(output.getContent()).toContain('activity permissions');
+    }
+  });
+
+  it('returns denied message without calling reset when handleCallback returns false', () => {
+    const env = createAppsScriptEnv();
+    env.oauthService.handleCallback.mockReturnValueOnce(false);
+
+    const output = env.authCallback({
+      parameter: { error: 'access_denied' },
+    });
+
+    expect(env.oauthService.handleCallback).toHaveBeenCalledTimes(1);
+    expect(env.oauthService.reset).not.toHaveBeenCalled();
+    expect(output.getContent()).toContain('Authorization was denied.');
+  });
+
+  it('returns missing credentials message when Strava API credentials are not configured', () => {
+    const env = createAppsScriptEnv({
+      userProperties: { STRAVA_CLIENT_ID: '', STRAVA_CLIENT_SECRET: '' },
+    });
+
+    const output = env.authCallback({
+      parameter: { scope: 'read,activity:read_all' },
+    });
+
+    expect(env.oauthService.handleCallback).not.toHaveBeenCalled();
+    expect(env.oauthService.reset).not.toHaveBeenCalled();
+    expect(output.getContent()).toContain('Strava > Setup > Configure Strava API');
+  });
+
+  it('mentions unchecked Strava activity permissions in UNAUTHORIZED (HTTP 401) alert and status', () => {
+    const env = createAppsScriptEnv({
+      fetchImpl: () => createHttpResponse(401, '{"message":"Authorization Error"}'),
+    });
+
+    const result = env.context.runAllRideProcessing();
+
+    expect(result).toEqual({ status: 'unauthorized', rideCount: 0 });
+    expect(env.uiAlerts).toHaveLength(1);
+    expect(env.uiAlerts[0]).toContain('HTTP 401');
+    expect(env.uiAlerts[0]).toContain('activity permissions');
+    expect(env.uiAlerts[0]).toContain('Strava > Setup > Reset Strava authorization');
+    expect(env.uiAlerts[0]).toContain('Strava > Setup > Authorize Strava');
+
+    expect(env.scriptProps.getProperty('LAST_SYNC_STATUS')).toBe('unauthorized');
+    expect(env.scriptProps.getProperty('LAST_SYNC_MESSAGE')).toContain('activity permissions');
+  });
+
+  it('reminds users to keep activity permissions checked in ui.logAuthorizationUrl', () => {
+    const env = createAppsScriptEnv();
+
+    env.ui.logAuthorizationUrl('https://www.strava.com/oauth/authorize?scope=activity:read_all');
+
+    expect(env.htmlOutputs).toHaveLength(1);
+    expect(env.htmlOutputs[0]).toContain('Keep activity permissions checked');
   });
 });

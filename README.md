@@ -40,7 +40,7 @@ Own your Strava ride data using everyone's favorite database: Google Sheets.
 ### 4. Authorize Strava
 
 1. Select **Strava > Setup > Authorize Strava** (or run any import action, which automatically opens the authorization dialog if access is not yet granted).
-2. Click **Authorize with Strava** (or copy the Authorization URL) in the dialog and approve `activity:read_all` access.
+2. Click **Authorize with Strava** (or copy the Authorization URL) in the dialog and keep activity permissions checked on the Strava consent page (`activity:read_all` for all rides, or at least `activity:read` for public rides). If activity permissions are unchecked, authorization will be rejected so you can retry.
 3. Once you see **"Success! Strava is now authorized."**, close the browser tab and return to your Google Sheet.
 
 ### 5. Create sheets and import activities
@@ -64,10 +64,10 @@ Keep `raw_data` and connected Looker Studio dashboards fresh without opening the
 
 ### Resetting authorization
 
-If you rotate your Strava Client Secret, change scopes, or encounter a `401` authorization error:
+If you rotate your Strava Client Secret, change scopes, or encounter a `401` authorization error (commonly caused by unchecked Strava activity permissions or an expired token):
 1. Select **Strava > Setup > Reset Strava authorization**.
 2. Run **Strava > Setup > Configure Strava API** (if your credentials changed).
-3. Run **Strava > Setup > Authorize Strava** to reconnect.
+3. Run **Strava > Setup > Authorize Strava** to reconnect, making sure activity permissions remain checked on the Strava consent screen.
 
 ---
 
