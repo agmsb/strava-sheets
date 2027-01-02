@@ -1367,7 +1367,7 @@ const stravaApi = {
     return null;
   },
 
-  // Parses Strava X-RateLimit-Usage and X-RateLimit-Limit headers safely.
+  // Parses Strava X-RateLimit-* and X-ReadRateLimit-* headers safely, selecting the stricter quota per window.
   _parseRateLimitHeaders(response) {
     if (!response) {
       return null;
@@ -1379,12 +1379,6 @@ const stravaApi = {
       headers = response.getAllHeaders();
     }
     if (!headers || typeof headers !== 'object') {
-      return null;
-    }
-
-    const usageHeader = this._getHeader(headers, 'X-RateLimit-Usage');
-    const limitHeader = this._getHeader(headers, 'X-RateLimit-Limit');
-    if (typeof usageHeader !== 'string' || typeof limitHeader !== 'string') {
       return null;
     }
 
@@ -1406,25 +1400,64 @@ const stravaApi = {
       return [first, second];
     };
 
-    const usage = parsePair(usageHeader);
-    const limit = parsePair(limitHeader);
-    if (!usage || !limit || limit[0] <= 0 || limit[1] <= 0) {
+    const parseBucket = (usageHeaderName, limitHeaderName) => {
+      const usageHeader = this._getHeader(headers, usageHeaderName);
+      const limitHeader = this._getHeader(headers, limitHeaderName);
+      if (typeof usageHeader !== 'string' || typeof limitHeader !== 'string') {
+        return null;
+      }
+
+      const usage = parsePair(usageHeader);
+      const limit = parsePair(limitHeader);
+      if (!usage || !limit || limit[0] <= 0 || limit[1] <= 0) {
+        return null;
+      }
+
+      const [shortUsage, dailyUsage] = usage;
+      const [shortLimit, dailyLimit] = limit;
+
+      return {
+        shortUsage,
+        dailyUsage,
+        shortLimit,
+        dailyLimit,
+        shortExceeded: shortUsage >= shortLimit,
+        dailyExceeded: dailyUsage >= dailyLimit,
+        quotaFull: shortUsage >= shortLimit || dailyUsage >= dailyLimit,
+        shortRatio: shortUsage / shortLimit,
+        dailyRatio: dailyUsage / dailyLimit,
+      };
+    };
+
+    const overall = parseBucket('X-RateLimit-Usage', 'X-RateLimit-Limit');
+    const read = parseBucket('X-ReadRateLimit-Usage', 'X-ReadRateLimit-Limit');
+    if (!overall && !read) {
       return null;
     }
 
-    const [shortUsage, dailyUsage] = usage;
-    const [shortLimit, dailyLimit] = limit;
+    const selectStricter = (primary, secondary, ratioKey, limitKey) => {
+      if (!primary) return secondary;
+      if (!secondary) return primary;
+      if (secondary[ratioKey] > primary[ratioKey]) return secondary;
+      if (primary[ratioKey] > secondary[ratioKey]) return primary;
+      return secondary[limitKey] < primary[limitKey] ? secondary : primary;
+    };
+
+    const shortBucket = selectStricter(overall, read, 'shortRatio', 'shortLimit');
+    const dailyBucket = selectStricter(overall, read, 'dailyRatio', 'dailyLimit');
 
     return {
-      shortUsage,
-      dailyUsage,
-      shortLimit,
-      dailyLimit,
-      shortExceeded: shortUsage >= shortLimit,
-      dailyExceeded: dailyUsage >= dailyLimit,
-      quotaFull: shortUsage >= shortLimit || dailyUsage >= dailyLimit,
-      shortRatio: shortUsage / shortLimit,
-      dailyRatio: dailyUsage / dailyLimit,
+      shortUsage: shortBucket.shortUsage,
+      dailyUsage: dailyBucket.dailyUsage,
+      shortLimit: shortBucket.shortLimit,
+      dailyLimit: dailyBucket.dailyLimit,
+      shortExceeded: shortBucket.shortExceeded,
+      dailyExceeded: dailyBucket.dailyExceeded,
+      quotaFull: shortBucket.shortExceeded || dailyBucket.dailyExceeded,
+      shortRatio: shortBucket.shortRatio,
+      dailyRatio: dailyBucket.dailyRatio,
+      overall,
+      read,
     };
   },
 

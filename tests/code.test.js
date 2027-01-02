@@ -455,6 +455,13 @@ describe('stravaApi._fetch structured HTTP errors and rate limits', () => {
       { 'X-RateLimit-Usage': '10', 'X-RateLimit-Limit': '100,1000' },
       { 'X-RateLimit-Usage': '10,20', 'X-RateLimit-Limit': '0,1000' },
       { 'X-RateLimit-Usage': 'NaN,20', 'X-RateLimit-Limit': '100,1000' },
+      { 'X-ReadRateLimit-Usage': 'bad-value', 'X-ReadRateLimit-Limit': '100,1000' },
+      {
+        'X-RateLimit-Usage': '10,20',
+        'X-RateLimit-Limit': '0,2000',
+        'X-ReadRateLimit-Usage': '10,20',
+        'X-ReadRateLimit-Limit': '100,0',
+      },
     ];
 
     malformedCases.forEach((headers) => {
@@ -465,6 +472,115 @@ describe('stravaApi._fetch structured HTTP errors and rate limits', () => {
       expect(result).toHaveLength(1);
       expect(env.stravaApi._lastRateLimit).toBeNull();
     });
+  });
+
+  it('throttles via Utilities.sleep when X-ReadRateLimit-Usage reaches 85% while overall usage is below 85%', () => {
+    const env = createAppsScriptEnv({
+      fetchImpl: () => createHttpResponse(200, [makeRide(1)], {
+        'X-RateLimit-Usage': '85, 500',
+        'X-RateLimit-Limit': '200, 2000',
+        'x-readratelimit-usage': '85, 500',
+        'x-readratelimit-limit': '100, 1000',
+      }),
+    });
+
+    const result = env.stravaApi._fetch('/athlete/activities');
+    expect(result).toHaveLength(1);
+    expect(env.sleepCalls).toEqual([1000]);
+    expect(env.stravaApi._lastRateLimit.shortUsage).toBe(85);
+    expect(env.stravaApi._lastRateLimit.shortLimit).toBe(100);
+    expect(env.stravaApi._lastRateLimit.shortRatio).toBeCloseTo(0.85);
+    expect(env.stravaApi._lastRateLimit.overall.shortLimit).toBe(200);
+    expect(env.stravaApi._lastRateLimit.read.shortLimit).toBe(100);
+  });
+
+  it('aborts immediately on HTTP 429 when X-ReadRateLimit-Usage is full while overall usage is at 50%', () => {
+    const env = createAppsScriptEnv({
+      fetchImpl: () => createHttpResponse(429, '{"message":"Rate Limit Exceeded"}', {
+        'X-RateLimit-Usage': '100,1000',
+        'X-RateLimit-Limit': '200,2000',
+        'X-ReadRateLimit-Usage': '100,1000',
+        'X-ReadRateLimit-Limit': '100,1000',
+      }),
+    });
+
+    let caught;
+    try {
+      env.stravaApi._fetch('/athlete/activities');
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught.code).toBe('RATE_LIMIT');
+    expect(caught.status).toBe(429);
+    expect(caught.rateLimit.quotaFull).toBe(true);
+    expect(caught.rateLimit.shortExceeded).toBe(true);
+    expect(caught.rateLimit.dailyExceeded).toBe(true);
+    expect(caught.rateLimit.shortUsage).toBe(100);
+    expect(caught.rateLimit.shortLimit).toBe(100);
+    expect(caught.rateLimit.dailyUsage).toBe(1000);
+    expect(caught.rateLimit.dailyLimit).toBe(1000);
+    expect(env.fetchMock).toHaveBeenCalledTimes(1);
+    expect(env.sleepCalls).toEqual([]);
+  });
+
+  it('selects the stricter bucket independently per window and falls back when only one header pair is valid', () => {
+    const env = createAppsScriptEnv();
+
+    // Overall stricter on 15m (180/200 = 0.9), read stricter on daily (900/1000 = 0.9)
+    const mixed = env.stravaApi._parseRateLimitHeaders(
+      createHttpResponse(200, [], {
+        'X-RateLimit-Usage': '180,500',
+        'X-RateLimit-Limit': '200,2000',
+        'X-ReadRateLimit-Usage': '50,900',
+        'X-ReadRateLimit-Limit': '100,1000',
+      })
+    );
+    expect(mixed.shortUsage).toBe(180);
+    expect(mixed.shortLimit).toBe(200);
+    expect(mixed.shortRatio).toBeCloseTo(0.9);
+    expect(mixed.dailyUsage).toBe(900);
+    expect(mixed.dailyLimit).toBe(1000);
+    expect(mixed.dailyRatio).toBeCloseTo(0.9);
+    expect(mixed.quotaFull).toBe(false);
+
+    // Only X-ReadRateLimit-* present
+    const readOnly = env.stravaApi._parseRateLimitHeaders(
+      createHttpResponse(200, [], {
+        'X-ReadRateLimit-Usage': '90,400',
+        'X-ReadRateLimit-Limit': '100,1000',
+      })
+    );
+    expect(readOnly.shortUsage).toBe(90);
+    expect(readOnly.shortLimit).toBe(100);
+    expect(readOnly.overall).toBeNull();
+    expect(readOnly.read).not.toBeNull();
+
+    // Overall malformed, read valid -> uses read
+    const malformedOverall = env.stravaApi._parseRateLimitHeaders(
+      createHttpResponse(200, [], {
+        'X-RateLimit-Usage': 'bad',
+        'X-RateLimit-Limit': '200,2000',
+        'X-ReadRateLimit-Usage': '100,500',
+        'X-ReadRateLimit-Limit': '100,1000',
+      })
+    );
+    expect(malformedOverall.quotaFull).toBe(true);
+    expect(malformedOverall.overall).toBeNull();
+    expect(malformedOverall.read.shortUsage).toBe(100);
+
+    // Read malformed, overall valid -> uses overall
+    const malformedRead = env.stravaApi._parseRateLimitHeaders(
+      createHttpResponse(200, [], {
+        'X-RateLimit-Usage': '170,1000',
+        'X-RateLimit-Limit': '200,2000',
+        'X-ReadRateLimit-Usage': '10,20',
+        'X-ReadRateLimit-Limit': '0,1000',
+      })
+    );
+    expect(malformedRead.shortRatio).toBeCloseTo(0.85);
+    expect(malformedRead.overall.shortUsage).toBe(170);
+    expect(malformedRead.read).toBeNull();
   });
 });
 
@@ -510,6 +626,32 @@ describe('stravaApi._fetchAllPages early stop, rate-limit pause, and time budget
     expect(result.nextPage).toBe(2);
     expect(result.stopReason).toBe('rate_limit');
     expect(env.fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('pauses pagination with stopReason=rate_limit when X-ReadRateLimit reports full quota while overall quota is at 50%', () => {
+    const page1 = Array.from({ length: 200 }, (_, i) => makeRide(i + 1));
+
+    const env = createAppsScriptEnv({
+      fetchImpl: (url) => {
+        if (url.includes('?page=1&')) {
+          return createHttpResponse(200, page1, {
+            'X-RateLimit-Usage': '100,500',
+            'X-RateLimit-Limit': '200,2000',
+            'X-ReadRateLimit-Usage': '100,500',
+            'X-ReadRateLimit-Limit': '100,1000',
+          });
+        }
+        throw new Error(`Should not fetch page 2 when read quota is full: ${url}`);
+      },
+    });
+
+    const result = env.stravaApi._fetchAllPages('/athlete/activities');
+    expect(result.items).toHaveLength(200);
+    expect(result.completed).toBe(false);
+    expect(result.nextPage).toBe(2);
+    expect(result.stopReason).toBe('rate_limit');
+    expect(env.fetchMock).toHaveBeenCalledTimes(1);
+    expect(env.sleepCalls).toEqual([]);
   });
 
   it('pauses pagination and flushes partial rows when 4.5-minute (270000 ms) time budget is reached, then resumes cleanly on next run', () => {
