@@ -1437,8 +1437,8 @@ describe('UTC sync cursor, fallback scan, chronological backfill sorting, and in
   });
 });
 
-describe('setupRollupSheets date-safe formulas and text formatting', () => {
-  it('creates monthly_data and yearly_data with date-safe SUMPRODUCT formulas and plain text column A formatting', () => {
+describe('setupRollupSheets dynamic array formulas and header resolution', () => {
+  it('creates monthly_data and yearly_data with date-safe dynamic array formulas and plain text column A formatting', () => {
     const env = createAppsScriptEnv();
 
     env.context.setupRollupSheets();
@@ -1448,10 +1448,10 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
     expect(monthly.rows).toEqual([
       ['Month (YYYY-MM)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
       [
-        '',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7))))',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$D$2:$D))',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$E$2:$E))',
+        '=IFERROR(SORT(UNIQUE(FILTER(ARRAYFORMULA(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)), raw_data!$A$2:$A<>""))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7))))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7)), raw_data!$D$2:$D))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7)), raw_data!$E$2:$E))), "")',
       ],
     ]);
     expect(monthly.numberFormats).toEqual([{ range: 'A2:A', format: '@' }]);
@@ -1462,17 +1462,22 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
     expect(yearly.rows).toEqual([
       ['Year (YYYY)', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
       [
-        '',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2))))',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$D$2:$D))',
-        '=IF(A2="", "", SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$E$2:$E))',
+        '=IFERROR(SORT(UNIQUE(FILTER(ARRAYFORMULA(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)), raw_data!$A$2:$A<>""))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&y))))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&y)), raw_data!$D$2:$D))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&y)), raw_data!$E$2:$E))), "")',
       ],
     ]);
     expect(yearly.numberFormats).toEqual([{ range: 'A2:A', format: '@' }]);
     expect(yearly.setFrozenRows).toHaveBeenCalledWith(1);
+
+    expect(env.uiAlerts).toHaveLength(1);
+    expect(env.uiAlerts[0]).toContain('Roll-up rows expand and update automatically');
+    expect(env.uiAlerts[0]).toContain('gear_data column B');
+    expect(env.uiAlerts[0]).not.toContain('copy row 2 formulas down');
   });
 
-  it('keeps gear_data and friends_data formulas unchanged without applying @ number format', () => {
+  it('creates gear_data in first-seen order with editable column B and friends_data with split/trim/sort formulas', () => {
     const env = createAppsScriptEnv();
 
     env.context.setupRollupSheets();
@@ -1482,13 +1487,14 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
     expect(gear.rows).toEqual([
       ['Gear ID', 'Gear Name', 'Rides', 'Distance (mi)', 'Elevation (ft)'],
       [
+        '=IFERROR(UNIQUE(FILTER(raw_data!$K$2:$K, raw_data!$K$2:$K<>"")), "")',
         '',
-        '',
-        '=IF(A2="", "", COUNTIF(raw_data!K:K, A2))',
-        '=IF(A2="", "", SUMIF(raw_data!K:K, A2, raw_data!D:D))',
-        '=IF(A2="", "", SUMIF(raw_data!K:K, A2, raw_data!E:E))',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, COUNTIF(raw_data!$K$2:$K, g))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, SUMIF(raw_data!$K$2:$K, g, raw_data!$D$2:$D))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, SUMIF(raw_data!$K$2:$K, g, raw_data!$E$2:$E))), "")',
       ],
     ]);
+    expect(gear.rows[1][0]).not.toContain('SORT(');
     expect(gear.numberFormats).toEqual([]);
     expect(gear.setFrozenRows).toHaveBeenCalledWith(1);
 
@@ -1497,13 +1503,81 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
     expect(friends.rows).toEqual([
       ['Friend Name', 'Rides', 'Distance (mi)'],
       [
-        '',
-        '=IF(A2="", "", COUNTIF(raw_data!M:M, "*"&A2&"*"))',
-        '=IF(A2="", "", SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D))',
+        '=IFERROR(LET(names, ARRAYFORMULA(TRIM(TOCOL(ARRAYFORMULA(SPLIT(FILTER(raw_data!$O$2:$O, raw_data!$O$2:$O<>""), ",")), 3))), SORT(UNIQUE(FILTER(names, names<>"")))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(f, COUNTIF(raw_data!$O$2:$O, "*"&f&"*"))), "")',
+        '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(f, SUMIF(raw_data!$O$2:$O, "*"&f&"*", raw_data!$D$2:$D))), "")',
       ],
     ]);
     expect(friends.numberFormats).toEqual([]);
     expect(friends.setFrozenRows).toHaveBeenCalledWith(1);
+  });
+
+  it('defaults to canonical columns A, D, E, K, O when raw_data does not exist yet and instructs next step', () => {
+    const env = createAppsScriptEnv({ rawDataSheet: null });
+
+    env.context.setupRollupSheets();
+
+    expect(env.sheets.monthly_data.rows[1][0]).toContain('raw_data!$A$2:$A');
+    expect(env.sheets.monthly_data.rows[1][2]).toContain('raw_data!$D$2:$D');
+    expect(env.sheets.monthly_data.rows[1][3]).toContain('raw_data!$E$2:$E');
+    expect(env.sheets.gear_data.rows[1][0]).toContain('raw_data!$K$2:$K');
+    expect(env.sheets.friends_data.rows[1][0]).toContain('raw_data!$O$2:$O');
+    expect(env.sheets.friends_data.rows[1][2]).toContain('raw_data!$D$2:$D');
+
+    // Every non-empty formula cell wraps in IFERROR(..., "")
+    ['monthly_data', 'yearly_data', 'gear_data', 'friends_data'].forEach((name) => {
+      env.sheets[name].rows[1].forEach((cell) => {
+        if (cell !== '') {
+          expect(cell.startsWith('=IFERROR(')).toBe(true);
+          expect(cell.endsWith(', "")')).toBe(true);
+        }
+      });
+    });
+
+    expect(env.uiAlerts).toHaveLength(1);
+    expect(env.uiAlerts[0]).toContain('Create rides sheet');
+    expect(env.uiAlerts[0]).toContain('expand automatically');
+  });
+
+  it('resolves raw_data columns by header name for legacy Friends in M and custom layouts', () => {
+    const legacyHeadersWithFriends = [
+      'Date', 'Name', 'Time (min)', 'Distance (mi)', 'Elevation (ft)', 'Avg Speed (mph)',
+      'Max Speed (mph)', 'Kilojoules', 'Avg Heart Rate', 'Max Heart Rate',
+      'Gear ID', 'Athlete Count', 'friends',
+    ];
+    const envLegacy = createAppsScriptEnv({
+      rawDataSheet: createMockSheet('raw_data', [legacyHeadersWithFriends]),
+    });
+
+    envLegacy.context.setupRollupSheets();
+
+    expect(envLegacy.sheets.friends_data.rows[1]).toEqual([
+      '=IFERROR(LET(names, ARRAYFORMULA(TRIM(TOCOL(ARRAYFORMULA(SPLIT(FILTER(raw_data!$M$2:$M, raw_data!$M$2:$M<>""), ",")), 3))), SORT(UNIQUE(FILTER(names, names<>"")))), "")',
+      '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(f, COUNTIF(raw_data!$M$2:$M, "*"&f&"*"))), "")',
+      '=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(f, SUMIF(raw_data!$M$2:$M, "*"&f&"*", raw_data!$D$2:$D))), "")',
+    ]);
+
+    const customHeaders = [
+      'Notes', 'Date', 'Name', 'Elevation (ft)', 'Distance (mi)', 'Gear ID', 'Friends',
+    ];
+    const envCustom = createAppsScriptEnv({
+      rawDataSheet: createMockSheet('raw_data', [customHeaders]),
+    });
+
+    envCustom.context.setupRollupSheets();
+
+    expect(envCustom.sheets.monthly_data.rows[1][0]).toContain('raw_data!$B$2:$B');
+    expect(envCustom.sheets.monthly_data.rows[1][2]).toContain('raw_data!$E$2:$E');
+    expect(envCustom.sheets.monthly_data.rows[1][3]).toContain('raw_data!$D$2:$D');
+    expect(envCustom.sheets.yearly_data.rows[1][0]).toContain('raw_data!$B$2:$B');
+    expect(envCustom.sheets.yearly_data.rows[1][2]).toContain('raw_data!$E$2:$E');
+    expect(envCustom.sheets.yearly_data.rows[1][3]).toContain('raw_data!$D$2:$D');
+    expect(envCustom.sheets.gear_data.rows[1][0]).toContain('raw_data!$F$2:$F');
+    expect(envCustom.sheets.gear_data.rows[1][3]).toContain('raw_data!$E$2:$E');
+    expect(envCustom.sheets.gear_data.rows[1][4]).toContain('raw_data!$D$2:$D');
+    expect(envCustom.sheets.friends_data.rows[1][0]).toContain('raw_data!$G$2:$G');
+    expect(envCustom.sheets.friends_data.rows[1][1]).toContain('raw_data!$G$2:$G');
+    expect(envCustom.sheets.friends_data.rows[1][2]).toContain('raw_data!$E$2:$E');
   });
 
   it('skips existing roll-up tabs without overwriting them and reports created and skipped tabs', () => {
@@ -1529,5 +1603,6 @@ describe('setupRollupSheets date-safe formulas and text formatting', () => {
     expect(env.uiAlerts).toHaveLength(1);
     expect(env.uiAlerts[0]).toContain('Created roll-up sheets: yearly_data, friends_data.');
     expect(env.uiAlerts[0]).toContain('Skipped existing sheets: monthly_data, gear_data.');
+    expect(env.uiAlerts[0]).toContain('Roll-up rows expand and update automatically');
   });
 });

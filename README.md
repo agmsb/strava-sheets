@@ -46,7 +46,7 @@ Own your Strava ride data using everyone's favorite database: Google Sheets.
 ### 5. Create sheets and import activities
 
 1. *(Optional)* Select **Strava > Setup > Create rides sheet** to create `raw_data` with its 14-column header schema, or **Strava > Setup > Create segment efforts sheet** to create `segment_effort_data` with its 4-column header schema. (Syncing into a blank spreadsheet also auto-creates the target sheet with frozen headers, and upgrades existing legacy sheets in place.)
-2. *(Optional)* Select **Strava > Setup > Create roll-up sheets** to create `monthly_data`, `yearly_data`, `gear_data`, and `friends_data` with starter formulas.
+2. *(Optional)* Select **Strava > Setup > Create roll-up sheets** to create `monthly_data`, `yearly_data`, `gear_data`, and `friends_data` with self-expanding dynamic array formulas that update automatically after every sync.
 3. Select **Strava > Setup > Get all rides** to import your full multi-sport Strava activity history into `raw_data` (existing rows are deduplicated automatically).
 4. Going forward, use **Strava > Update > Get new rides** to append only new activities recorded after the latest entry in `raw_data`, or **Strava > Update > Get segment efforts** to import deduplicated efforts for a specific segment ID.
 
@@ -107,63 +107,81 @@ If you rotate your Strava Client Secret, change scopes, or encounter a `401` aut
 
 ## Optional Roll-Up Sheets & Formulas
 
-You can create all four roll-up tabs automatically via **Strava > Setup > Create roll-up sheets**, or set them up manually using the formulas below.
+Select **Strava > Setup > Create roll-up sheets** to create `monthly_data`, `yearly_data`, `gear_data`, and `friends_data` with self-expanding Google Sheets dynamic array formulas in row 2. You do **not** need to type keys in column `A` or drag formulas down—each tab automatically expands as new rides sync into `raw_data` (or when you edit the `Friends` column), and wraps empty ranges in `IFERROR` so newly created tabs show clean blank cells before your first import.
+
+Column references are resolved automatically from `raw_data` row 1 header names (`Date`, `Distance (mi)`, `Elevation (ft)`, `Gear ID`, and case-insensitive `Friends`), defaulting to canonical columns `A`, `D`, `E`, `K`, and `O` if `raw_data` does not exist yet.
+
+> **Upgrading existing static roll-up tabs:** Re-running **Strava > Setup > Create roll-up sheets** skips existing tabs so your data is never overwritten. If you created roll-up tabs with an earlier version and want the dynamic array formulas, copy any custom `Gear Name` labels from `gear_data` column `B`, rename or delete the old roll-up tab(s), and run **Strava > Setup > Create roll-up sheets** again.
 
 ### `monthly_data`
 
-Format column `A` as **Plain text** (`Format > Number > Plain text`) so entries like `2025-01` display cleanly instead of being converted to dates, then put months formatted as `YYYY-MM` (e.g., `2025-01`) in column `A` starting at `A2`:
+Column `A` is formatted as **Plain text** (`@`) so `YYYY-MM` values never get converted to dates. Row 2 automatically extracts distinct months from `raw_data` dates (handling both ISO strings and Google Sheets date values), sorts them chronologically, and computes totals for every month:
 
 ```excel
+// Distinct months sorted chronologically (A2)
+=IFERROR(SORT(UNIQUE(FILTER(ARRAYFORMULA(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)), raw_data!$A$2:$A<>""))), "")
+
 // Rides by month (B2)
-=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)))
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7))))), "")
 
 // Distance in miles by month (C2)
-=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$D$2:$D)
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7)), raw_data!$D$2:$D))), "")
 
 // Elevation in feet by month (D2)
-=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(A2, "yyyy-mm"), 7)), raw_data!$E$2:$E)
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(m, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy-mm"), 7)=LEFT(TEXT(m, "yyyy-mm"), 7)), raw_data!$E$2:$E))), "")
 ```
 
 ### `yearly_data`
 
-Format column `A` as **Plain text** (`Format > Number > Plain text`) so entries like `2025` display cleanly, then put years formatted as `YYYY` (e.g., `2025`) in column `A` starting at `A2`:
+Column `A` is formatted as **Plain text** (`@`). Row 2 automatically extracts distinct `YYYY` years from `raw_data` dates, sorts them chronologically, and computes yearly totals:
 
 ```excel
+// Distinct years sorted chronologically (A2)
+=IFERROR(SORT(UNIQUE(FILTER(ARRAYFORMULA(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)), raw_data!$A$2:$A<>""))), "")
+
 // Rides by year (B2)
-=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)))
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&y))))), "")
 
 // Distance in miles by year (C2)
-=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$D$2:$D)
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&y)), raw_data!$D$2:$D))), "")
 
 // Elevation in feet by year (D2)
-=SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&A2)), raw_data!$E$2:$E)
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(y, SUMPRODUCT(--(LEFT(TEXT(raw_data!$A$2:$A, "yyyy"), 4)=(""&y)), raw_data!$E$2:$E))), "")
 ```
 
 ### `gear_data`
 
-Strava assigns each bike a unique Gear ID in `raw_data!K:K` (for example, `b7595586`). Put each Gear ID in column `A` (and an optional friendly bike name in column `B`):
+Strava assigns each bike a unique Gear ID in `raw_data` (canonical column `K`, for example `b7595586`). Column `A` lists unique non-empty Gear IDs in **first-seen order** (`UNIQUE` without `SORT`) so newly imported bikes append to the bottom without shifting your manually entered friendly bike names in column `B` (`Gear Name`):
 
 ```excel
+// Unique Gear IDs in first-seen order (A2)
+=IFERROR(UNIQUE(FILTER(raw_data!$K$2:$K, raw_data!$K$2:$K<>"")), "")
+
+// Column B (Gear Name): leave blank or type friendly bike names manually
+
 // Rides by gear (C2)
-=COUNTIF(raw_data!K:K, A2)
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, COUNTIF(raw_data!$K$2:$K, g))), "")
 
 // Distance in miles by gear (D2)
-=SUMIF(raw_data!K:K, A2, raw_data!D:D)
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, SUMIF(raw_data!$K$2:$K, g, raw_data!$D$2:$D))), "")
 
 // Elevation in feet by gear (E2)
-=SUMIF(raw_data!K:K, A2, raw_data!E:E)
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(g, SUMIF(raw_data!$K$2:$K, g, raw_data!$E$2:$E))), "")
 ```
 
 ### `friends_data`
 
-After adding a `Friends` column in `raw_data!M:M` with comma-separated names (`First Name Last Name`), put each friend's name in column `A` starting at `A2`:
+Add a `Friends` column to `raw_data` (canonical column `O` on new sheets, or an existing `Friends` column such as legacy column `M`) with comma-separated names (e.g., `Alice Smith, Bob Jones`). `friends_data` automatically detects the `Friends` header (case-insensitive), splits comma-separated names, trims whitespace, deduplicates and sorts them in column `A`, and calculates ride counts and mileage in columns `B` and `C`:
 
 ```excel
+// Distinct friend names split, trimmed, and sorted (A2)
+=IFERROR(LET(names, ARRAYFORMULA(TRIM(TOCOL(ARRAYFORMULA(SPLIT(FILTER(raw_data!$O$2:$O, raw_data!$O$2:$O<>""), ",")), 3))), SORT(UNIQUE(FILTER(names, names<>"")))), "")
+
 // Rides by friend (B2)
-=COUNTIF(raw_data!M:M, "*"&A2&"*")
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(f, COUNTIF(raw_data!$O$2:$O, "*"&f&"*"))), "")
 
 // Distance in miles by friend (C2)
-=SUMIF(raw_data!M:M, "*"&A2&"*", raw_data!D:D)
+=IFERROR(MAP(FILTER(A2:A, A2:A<>""), LAMBDA(f, SUMIF(raw_data!$O$2:$O, "*"&f&"*", raw_data!$D$2:$D))), "")
 ```
 
 ---
